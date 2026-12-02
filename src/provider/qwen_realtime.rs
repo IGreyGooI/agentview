@@ -53,7 +53,7 @@ pub use wire_observation::{QwenRealtimeWireDirection, QwenRealtimeWireEvent};
 use super::ModelSpec;
 
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
-const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TEXT_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 static NEXT_CONTEXT_RESPONSE: AtomicU64 = AtomicU64::new(1);
 const MAX_PENDING_CONTEXT_CUES: usize = 16;
 
@@ -471,7 +471,11 @@ impl ReactionPort for QwenRealtimeProvider {
         )?;
         let tool_feedback = self.follow_up || !frame.submission().staged_inputs().is_empty();
         let optional_context = self.context_frame_pending && !tool_feedback;
-        let mut response_bytes = ResponseBytes::default();
+        let mut response_bytes = if self.mode.audio() {
+            ResponseBytes::StreamingAudio
+        } else {
+            ResponseBytes::Text(0)
+        };
         let fresh = if matches!(frame.basis(), FrameBasis::Full) {
             let mut socket = self.connect().await?;
             let created = response_bytes.receive(&mut socket).await?;
@@ -626,8 +630,11 @@ impl ReactionPort for QwenRealtimeProvider {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct ResponseBytes(usize);
+#[derive(Clone, Copy)]
+enum ResponseBytes {
+    Text(usize),
+    StreamingAudio,
+}
 
 impl ResponseBytes {
     async fn receive(&mut self, socket: &mut Socket) -> Result<Value, Fault> {
@@ -636,11 +643,15 @@ impl ResponseBytes {
     }
 
     fn admit(&mut self, event: Value, bytes: usize) -> Result<Value, Fault> {
-        self.0 = self
-            .0
-            .checked_add(bytes)
-            .filter(|bytes| *bytes <= MAX_RESPONSE_BYTES)
-            .ok_or_else(|| Fault::retryable(Code::Limit, Reason::OutputLimit))?;
+        // The provider sends voice incrementally over the same socket that
+        // carries microphone input. Cumulative bytes can grow during valid
+        // playback, so only text reactions enforce a total response budget.
+        if let Self::Text(total) = self {
+            *total = total
+                .checked_add(bytes)
+                .filter(|bytes| *bytes <= MAX_TEXT_RESPONSE_BYTES)
+                .ok_or_else(|| Fault::retryable(Code::Limit, Reason::OutputLimit))?;
+        }
         if event["type"] == "error" {
             return Err(output::server_error(&event["error"]));
         }

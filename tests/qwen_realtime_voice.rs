@@ -3575,6 +3575,159 @@ async fn smart_turn_voice_streams_two_rounds_and_refreshes_the_frame_after_respo
 }
 
 #[tokio::test]
+async fn smart_turn_accepts_speech_after_more_than_eight_mebibytes_of_response_audio() {
+    const CHUNK_BYTES: usize = 32 * 1024;
+    const CHUNKS: usize = 257;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/api-ws/v1/realtime", listener.local_addr().unwrap());
+    let pcm = vec![3u8; CHUNK_BYTES];
+    let encoded = STANDARD.encode(&pcm);
+    let server = tokio::spawn(async move {
+        let mut socket = accept_session(&listener).await;
+        let initial = receive(&mut socket).await;
+        assert_eq!(
+            initial["session"]["turn_detection"]["type"],
+            "smart_turn_v2"
+        );
+        acknowledge_update(&mut socket, &initial).await;
+        assert_eq!(receive_audio(&mut socket).await, [11, 0, 12, 0]);
+        send_input(&mut socket, "input_before_long_reply").await;
+        for event in [
+            json!({
+                "type": "response.created",
+                "response": {"id": "long_reply", "status": "in_progress", "output": []},
+            }),
+            json!({
+                "type": "response.output_item.added", "response_id": "long_reply",
+                "output_index": 0,
+                "item": {
+                    "id": "long_answer", "type": "message", "status": "in_progress",
+                    "role": "assistant", "content": [],
+                },
+            }),
+            json!({
+                "type": "response.content_part.added", "response_id": "long_reply",
+                "item_id": "long_answer", "output_index": 0, "content_index": 0,
+                "part": {"type": "audio", "text": ""},
+            }),
+        ] {
+            send(&mut socket, event).await;
+        }
+        for _ in 0..CHUNKS {
+            send(
+                &mut socket,
+                json!({
+                    "type": "response.audio.delta", "response_id": "long_reply",
+                    "item_id": "long_answer", "output_index": 0, "content_index": 0,
+                    "delta": encoded,
+                }),
+            )
+            .await;
+        }
+        // The response stays active until the consumer receives every chunk.
+        // This append proves speech still reaches the same provider socket
+        // after both the PCM and Base64 wire totals have exceeded 8 MiB.
+        assert_eq!(receive_audio(&mut socket).await, [31, 0, 32, 0]);
+        send(
+            &mut socket,
+            json!({
+                "type": "input_audio_buffer.speech_started", "item_id": "input_after_long_reply",
+                "audio_start_ms": 200,
+            }),
+        )
+        .await;
+        send(
+            &mut socket,
+            json!({
+                "type": "response.done",
+                "response": {
+                    "id": "long_reply", "status": "cancelled",
+                    "status_details": {"type": "cancelled", "reason": "turn_detected"},
+                    "modalities": ["text", "audio"],
+                    "output": [{
+                        "id": "long_answer", "type": "message", "status": "incomplete",
+                        "role": "assistant", "content": [{"type": "audio", "transcript": ""}],
+                    }],
+                },
+            }),
+        )
+        .await;
+        let refreshed = receive_context_update(&mut socket).await;
+        acknowledge_update(&mut socket, &refreshed).await;
+        send_committed_input(&mut socket, "input_after_long_reply", 300).await;
+        send_audio_reply(
+            &mut socket,
+            "reply_after_long_audio",
+            "answer_after_long_audio",
+            "收到，请继续。",
+            &[7, 0, 8, 0],
+            None,
+        )
+        .await;
+        await_session_close(&mut socket).await;
+    });
+
+    let (mut application, input, mut events) =
+        QwenRealtimeVoiceApplication::mount(|| view! {}, text_voice_provider(&endpoint)).unwrap();
+    let operation = async {
+        input.append_pcm16(&[11, 0, 12, 0]).await.unwrap();
+        let mut received_bytes = 0;
+        let mut interrupted = false;
+        let mut input_committed = false;
+        let mut next_reply_audio = Vec::new();
+        loop {
+            let event = events.next_event().await.unwrap_or_else(|fault| {
+                panic!("voice stream failed after {received_bytes} PCM bytes: {fault:?}")
+            });
+            match event {
+                QwenRealtimeAudioEvent::AudioDelta {
+                    response_id, pcm16, ..
+                } if response_id == "long_reply" => {
+                    assert_eq!(pcm16, pcm);
+                    received_bytes += pcm16.len();
+                    if received_bytes == CHUNK_BYTES * CHUNKS {
+                        assert!(received_bytes > 8 * 1024 * 1024);
+                        input.append_pcm16(&[31, 0, 32, 0]).await.unwrap();
+                    }
+                }
+                QwenRealtimeAudioEvent::ResponseEnded {
+                    response_id,
+                    status: QwenRealtimeResponseStatus::Cancelled,
+                    error: None,
+                } if response_id == "long_reply" => interrupted = true,
+                QwenRealtimeAudioEvent::InputCommitted { item_id }
+                    if item_id == "input_after_long_reply" =>
+                {
+                    input_committed = true
+                }
+                QwenRealtimeAudioEvent::AudioDelta {
+                    response_id, pcm16, ..
+                } if response_id == "reply_after_long_audio" => next_reply_audio.extend(pcm16),
+                QwenRealtimeAudioEvent::ResponseEnded {
+                    response_id,
+                    status: QwenRealtimeResponseStatus::Completed,
+                    error: None,
+                } if response_id == "reply_after_long_audio" => break,
+                _ => {}
+            }
+        }
+        assert_eq!(received_bytes, CHUNK_BYTES * CHUNKS);
+        assert!(interrupted);
+        assert!(input_committed);
+        assert_eq!(next_reply_audio, [7, 0, 8, 0]);
+        input.finish().await.unwrap();
+    };
+    let (outcome, ()) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(application.run(), operation)
+    })
+    .await
+    .expect("long audio must preserve the voice application and subsequent speech");
+    assert_eq!(outcome.unwrap(), ReactionOutcome::Completed);
+    application.shutdown().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn spoken_interruption_keeps_streaming_audio_and_continues_on_the_same_session() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}/api-ws/v1/realtime", listener.local_addr().unwrap());
