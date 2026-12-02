@@ -1115,6 +1115,7 @@ preference order 保留完整 endpoint slug（包括 `/us` 等 variant suffix）
 和后台/forced 摘要请求发送，并计入完整 HTTP body 的字节计量与上下文估算。
 `with_dashscope_caching(true)` 选择 DashScope Responses Session 缓存，前台发送
 `x-dashscope-session-cache: enable`，使用 `store:true` 和 `previous_response_id` 继续已完成的远端前缀。
+DashScope 续轮与 Temporary 请求每次重传当前工具定义、tool choice 和 parallel-tool 设置。
 `with_ark_caching(true)` 保持 Ark 的 JSON `caching.type=enabled` 扩展。两者共用既有 cursor、
 ephemeral 和 Temporary 生命周期，最后一次 caching builder 选择提供商。默认不启用 Session 缓存。
 摘要、Decision 和无可复用远端父节点的 ephemeral 请求不启用 Session 缓存。DashScope 如需关闭

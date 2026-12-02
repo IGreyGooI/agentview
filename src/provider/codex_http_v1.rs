@@ -926,7 +926,11 @@ impl CodexHttpV1Encoder {
         };
         let mut wire = CodexHttpV1WireRequest::with_input_and_instructions(&request, &input, "");
         wire.previous_response_id = previous_response_id;
-        if previous_response_id.is_some() {
+        // Ark restores the tools from its stored parent. DashScope restores
+        // conversation input but defaults omitted tool settings again, which
+        // would remove schemas and change parallel-call behavior on this turn.
+        // Keep the current catalog/settings in each DashScope continuation.
+        if previous_response_id.is_some() && !self.dashscope_caching_enabled() {
             wire.tools = None;
             wire.tool_choice = None;
             wire.parallel_tool_calls = None;
@@ -952,9 +956,13 @@ impl CodexHttpV1Encoder {
         );
         let mut wire = CodexHttpV1WireRequest::with_input_and_instructions(&request, input, "");
         wire.previous_response_id = Some(previous_response_id);
-        wire.tools = None;
-        wire.tool_choice = None;
-        wire.parallel_tool_calls = None;
+        // DashScope does not inherit these settings with its response cursor.
+        // A temporary child therefore needs the same explicit catalog as Main.
+        if !self.dashscope_caching_enabled() {
+            wire.tools = None;
+            wire.tool_choice = None;
+            wire.parallel_tool_calls = None;
+        }
         serialize_json_bounded(&wire, limit)
     }
 

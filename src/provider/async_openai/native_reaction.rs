@@ -259,21 +259,28 @@ impl ReactionPort for AsyncOpenAiResponsesProvider {
                 OpenAiResponsesCallKind::BackgroundCompaction,
             )
         });
-        if serde_json::from_slice::<Value>(&prepared.request_body).is_err() {
-            let fault = port_fault(
-                OpenAiFailureClass::RequestPreparation,
-                "native request body is not one JSON value",
-            );
-            return Err(self
-                .observe_preparation_rejection(
-                    &frame,
-                    fault,
-                    OpenAiResponsesRequestPreparationReason::Encoding,
-                    request_body_bytes,
-                    compacted_base_used,
-                )
-                .await);
-        }
+        let dashscope_parent = match serde_json::from_slice::<Value>(&prepared.request_body) {
+            Ok(request) => request
+                .get("previous_response_id")
+                .filter(|_| prepared.dashscope_session_cache)
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            Err(_) => {
+                let fault = port_fault(
+                    OpenAiFailureClass::RequestPreparation,
+                    "native request body is not one JSON value",
+                );
+                return Err(self
+                    .observe_preparation_rejection(
+                        &frame,
+                        fault,
+                        OpenAiResponsesRequestPreparationReason::Encoding,
+                        request_body_bytes,
+                        compacted_base_used,
+                    )
+                    .await);
+            }
+        };
         let mut request = self
             .client
             .post(self.config.url("/responses"))
@@ -461,23 +468,20 @@ impl ReactionPort for AsyncOpenAiResponsesProvider {
                 }
                 accounting.finish(OpenAiResponsesCallOutcome::Failed);
                 if possible_cache_miss {
-                    let missing = {
+                    let error_body = {
                         let captured = stream_capture
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        serde_json::from_slice::<Value>(&captured.body).is_ok_and(|body| {
-                            body.pointer("/error/code").and_then(Value::as_str)
-                                == Some("InvalidParameter.PreviousResponseNotFound")
-                        })
+                        captured.body.clone()
                     };
-                    if missing {
-                        // Ark's structured error means the remote prefix was
-                        // lost. Full replay can recover the retained local
-                        // context; all other admission errors keep their
-                        // ordinary terminal classification.
+                    if missing_cached_response(&error_body, dashscope_parent.as_deref()).await {
+                        // The endpoint maintains stored parents independently
+                        // from the retained local window. A missing parent can
+                        // use the existing Full replay recovery; other request
+                        // errors retain their terminal classification.
                         return continuity.fail(port_fault(
                             OpenAiFailureClass::UpstreamRetryable,
-                            "Ark previous response is no longer available",
+                            "Stored previous response is no longer available",
                         ));
                     }
                 }
@@ -1822,6 +1826,34 @@ fn protocol(diagnostic: impl Into<String>) -> ReactionPortFault {
 
 fn upstream_rejected(diagnostic: impl Into<String>) -> ReactionPortFault {
     port_fault(OpenAiFailureClass::UpstreamRejected, diagnostic)
+}
+
+async fn missing_cached_response(body: &[u8], dashscope_parent: Option<&str>) -> bool {
+    if serde_json::from_slice::<Value>(body).is_ok_and(|body| {
+        body.pointer("/error/code").and_then(Value::as_str)
+            == Some("InvalidParameter.PreviousResponseNotFound")
+    }) {
+        return true;
+    }
+    // DashScope reports many unrelated validation errors with InvalidParameter.
+    // Only its exact missing-parent message for this request's cursor may enter
+    // the existing replay path; malformed or other errors remain terminal.
+    let Some(parent) = dashscope_parent else {
+        return false;
+    };
+    let expected = format!("Not found previous_response_id: {parent}.");
+    let mut events = futures::stream::iter([Ok::<_, std::convert::Infallible>(body)]).eventsource();
+    while let Some(Ok(event)) = events.next().await {
+        if event.event == "error"
+            && serde_json::from_str::<Value>(&event.data).is_ok_and(|body| {
+                body.get("code").and_then(Value::as_str) == Some("InvalidParameter")
+                    && body.get("message").and_then(Value::as_str) == Some(expected.as_str())
+            })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
