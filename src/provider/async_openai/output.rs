@@ -491,7 +491,7 @@ impl OpenAiOutputLedger {
                 "OpenAI response emitted more than one response.created event",
             ));
         }
-        let id = response_lifecycle_id(payload, "in_progress")?;
+        let id = response_lifecycle_id(payload, &["queued", "in_progress"])?;
         self.bind_response_id(id)?;
         self.response_created = true;
         self.response_created_sequence = optional_sequence(payload);
@@ -507,7 +507,7 @@ impl OpenAiOutputLedger {
                 "OpenAI response emitted more than one response.in_progress event",
             ));
         }
-        let id = response_lifecycle_id(payload, "in_progress")?;
+        let id = response_lifecycle_id(payload, &["in_progress"])?;
         self.bind_response_id(id)?;
         self.response_in_progress = true;
         self.response_in_progress_sequence = optional_sequence(payload);
@@ -1827,8 +1827,12 @@ fn completed_response(
 
 fn response_lifecycle_id(
     payload: &Map<String, Value>,
-    expected_status: &str,
+    allowed_statuses: &[&str],
 ) -> Result<String, ProviderFault> {
+    // The upstream supplies the identity at each lifecycle event. Without a
+    // usable envelope/id, later output could bind to a different response or
+    // install an unrelated stored cursor. Keep the existing protocol fault for
+    // this response when that identity cannot be established.
     let response = payload
         .get("response")
         .and_then(Value::as_object)
@@ -1838,9 +1842,13 @@ fn response_lifecycle_id(
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .ok_or_else(|| invalid_lifecycle("OpenAI response lifecycle has an invalid id"))?;
+    // The upstream owns status transitions and may emit a queued creation before
+    // generation starts. Validate against this event's accepted phases so that
+    // creation is admitted while an in-progress event cannot claim a terminal
+    // phase. Other invalid states retain the current response's protocol fault.
     match response.get("status") {
         None => {}
-        Some(Value::String(status)) if status == expected_status => {}
+        Some(Value::String(status)) if allowed_statuses.contains(&status.as_str()) => {}
         Some(_) => {
             return Err(invalid_lifecycle(
                 "OpenAI response lifecycle has an invalid status",
@@ -3186,6 +3194,26 @@ mod tests {
             usize::try_from(ITEM_COUNT * 2).unwrap() + 6,
             "a duplicate output index stops after one indexed operation"
         );
+    }
+
+    #[test]
+    fn queued_is_accepted_only_on_response_creation() {
+        let (mut ledger, done) = completed_message_ledger();
+        ledger
+            .record_response_created(&response_lifecycle("resp_test", "queued"))
+            .unwrap();
+        assert!(ledger
+            .record_response_in_progress(&response_lifecycle("resp_test", "queued"))
+            .is_err());
+        ledger
+            .record_response_in_progress(&response_lifecycle("resp_test", "in_progress"))
+            .unwrap();
+        ledger.complete(&completed(vec![done])).unwrap();
+
+        let mut ledger = OpenAiOutputLedger::default();
+        assert!(ledger
+            .record_response_created(&response_lifecycle("resp_test", "completed"))
+            .is_err());
     }
 
     #[test]

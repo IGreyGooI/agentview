@@ -996,9 +996,12 @@ impl AsyncOpenAiResponsesProvider {
 
     #[cfg(feature = "legacy-provider-port")]
     fn ensure_legacy_mode(&self) -> Result<(), ProviderFault> {
-        if self.encoder.ark_caching_enabled() {
+        // Stored cursor coverage is maintained by the Frame-native state. A
+        // legacy submission cannot advance that state and would later reuse a
+        // cursor that omits its input, so reject this submission before HTTP.
+        if self.encoder.session_caching_enabled() {
             return Err(ProviderFault::model_rejected(
-                "Ark caching requires the Frame-native Responses protocol",
+                "Session caching requires the Frame-native Responses protocol",
             )
             .with_code(ProviderFaultCode::RequestPreparation));
         }

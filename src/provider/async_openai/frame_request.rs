@@ -216,7 +216,7 @@ impl ResponsesFrameRequestState {
         &mut self,
         encoder: &CodexHttpV1Encoder,
     ) -> Result<(), ResponsesFrameRequestFault> {
-        if !encoder.ark_caching_enabled() {
+        if !encoder.session_caching_enabled() {
             return Ok(());
         }
         if !self.is_forkable() {
@@ -445,9 +445,14 @@ impl ResponsesFrameRequestState {
         } else {
             None
         };
+        // The accepted Frame owns the current System/tool snapshot, while the
+        // stored upstream response covers only its completed wire prefix. A
+        // changed snapshot or unsealed prefix must upload the full current
+        // context so the model cannot inherit old instructions or omit new tool
+        // definitions. A mismatch discards only this request's cache reuse.
         let inherited_cache = previous
             .filter(|previous| {
-                encoder.ark_caching_enabled()
+                encoder.session_caching_enabled()
                     && matches!(frame.basis(), FrameBasis::DeltaFrom(_))
                     && state.instructions == previous.instructions
             })
@@ -471,7 +476,7 @@ impl ResponsesFrameRequestState {
         // exact coverage boundary, followed by this request's ephemeral input.
         let request_encoder =
             if previous_response.is_none() && (has_ephemeral || state.temporary_parent.is_some()) {
-                Cow::Owned(encoder.without_ark_caching())
+                Cow::Owned(encoder.without_session_caching())
             } else {
                 Cow::Borrowed(encoder)
             };
@@ -509,7 +514,7 @@ impl ResponsesFrameRequestState {
         } else {
             request_body.len()
         };
-        state.ark_cache = if encoder.ark_caching_enabled() && state.temporary_parent.is_none() {
+        state.ark_cache = if encoder.session_caching_enabled() && state.temporary_parent.is_none() {
             Some(ArkCacheState {
                 tools: tools.to_vec(),
                 parallel_tool_calls: encoder.parallel_tool_calls_enabled(),
@@ -538,6 +543,7 @@ impl ResponsesFrameRequestState {
             request_body,
             context_bytes,
             cache_continuation: previous_response.is_some(),
+            dashscope_session_cache: request_encoder.dashscope_caching_enabled(),
             state,
         })
     }
@@ -768,6 +774,7 @@ pub(super) struct PreparedResponsesFrameRequest {
     pub(super) request_body: Vec<u8>,
     pub(super) context_bytes: usize,
     pub(super) cache_continuation: bool,
+    pub(super) dashscope_session_cache: bool,
     pub(super) state: ResponsesFrameRequestState,
 }
 

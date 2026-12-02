@@ -274,14 +274,15 @@ impl ReactionPort for AsyncOpenAiResponsesProvider {
                 )
                 .await);
         }
-        let request = match self
+        let mut request = self
             .client
             .post(self.config.url("/responses"))
             .headers(self.config.headers())
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(prepared.request_body.clone())
-            .build()
-        {
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        if prepared.dashscope_session_cache {
+            request = request.header("x-dashscope-session-cache", "enable");
+        }
+        let request = match request.body(prepared.request_body.clone()).build() {
             Ok(request) => request,
             Err(_) => {
                 let fault = port_fault(
@@ -612,6 +613,9 @@ impl ReactionPort for AsyncOpenAiResponsesProvider {
 
     fn fork_temporary(&mut self) -> Result<Box<dyn ReactionPort>, ReactionPortFault> {
         let mut child = self.fork_snapshot()?;
+        // A snapshot taken before the first completed stored or local window
+        // has no parent context for a temporary branch. Reject only this fork
+        // with ForkNotReady so it cannot run against an empty conversation.
         match child.reaction_frame.as_mut() {
             Some(state) => state.make_temporary(&child.encoder).map_err(|_| {
                 ReactionPortFault::retryable(
@@ -619,7 +623,7 @@ impl ReactionPort for AsyncOpenAiResponsesProvider {
                     ReactionPortFaultReason::ForkNotReady,
                 )
             })?,
-            None if child.encoder.ark_caching_enabled() => {
+            None if child.encoder.session_caching_enabled() => {
                 return Err(ReactionPortFault::retryable(
                     ReactionPortFaultCode::Rejected,
                     ReactionPortFaultReason::ForkNotReady,
@@ -1823,6 +1827,7 @@ fn upstream_rejected(diagnostic: impl Into<String>) -> ReactionPortFault {
 #[cfg(test)]
 mod tests {
     mod call_accounting;
+    mod dashscope_session_cache;
     mod main_ephemeral_cache;
     mod stream_observation;
     mod stream_timeouts;

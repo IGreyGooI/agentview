@@ -182,7 +182,7 @@ pub struct CodexHttpV1Options {
     explicit_assistant_status: bool,
     parallel_tool_calls: bool,
     prompt_cache_comparison_response_id: Option<String>,
-    ark_caching: bool,
+    session_caching: Option<ResponsesSessionCaching>,
     decision_output: Option<DecisionTextOptions>,
 }
 
@@ -215,7 +215,7 @@ impl CodexHttpV1Options {
             explicit_assistant_status: false,
             parallel_tool_calls: false,
             prompt_cache_comparison_response_id: None,
-            ark_caching: false,
+            session_caching: None,
             decision_output: None,
         })
     }
@@ -280,9 +280,26 @@ impl CodexHttpV1Options {
     /// cache hint; enable it only for an endpoint and model that support it.
     /// Legacy ProviderPort submission does not support this mode.
     pub fn with_ark_caching(mut self, enabled: bool) -> Self {
-        self.ark_caching = enabled;
+        self.session_caching = enabled.then_some(ResponsesSessionCaching::Ark);
         self
     }
+
+    /// Enables DashScope Responses Session caching on the native Responses port.
+    ///
+    /// Stored responses continue through `previous_response_id`. The HTTP port
+    /// sends `x-dashscope-session-cache: enable` instead of Ark's JSON extension.
+    /// Select this only for a supporting endpoint and model. Session caching is
+    /// disabled by default, and the last caching builder selects the provider.
+    pub fn with_dashscope_caching(mut self, enabled: bool) -> Self {
+        self.session_caching = enabled.then_some(ResponsesSessionCaching::DashScope);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponsesSessionCaching {
+    Ark,
+    DashScope,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -652,8 +669,12 @@ impl CodexHttpV1Encoder {
         self.options.model()
     }
 
-    pub(crate) const fn ark_caching_enabled(&self) -> bool {
-        self.options.ark_caching
+    pub(crate) const fn session_caching_enabled(&self) -> bool {
+        self.options.session_caching.is_some()
+    }
+
+    pub(crate) fn dashscope_caching_enabled(&self) -> bool {
+        self.options.session_caching == Some(ResponsesSessionCaching::DashScope)
     }
 
     pub(crate) const fn parallel_tool_calls_enabled(&self) -> bool {
@@ -661,14 +682,16 @@ impl CodexHttpV1Encoder {
     }
 
     /// Builds an isolated encoder for requests that cannot retain remote input.
-    pub(crate) fn without_ark_caching(&self) -> Self {
-        Self::new(self.options.clone().with_ark_caching(false))
+    pub(crate) fn without_session_caching(&self) -> Self {
+        let mut options = self.options.clone();
+        options.session_caching = None;
+        Self::new(options)
     }
 
     /// Derives request-local structured output from the submitted Frame.
     /// The configured encoder never retains a previous judgment's contract.
     pub(crate) fn for_decision(&self, declaration: &DecisionDeclaration) -> Self {
-        let mut encoder = self.without_ark_caching();
+        let mut encoder = self.without_session_caching();
         encoder.options.tools = None;
         encoder.options.parallel_tool_calls = false;
         encoder.options.prompt_cache_comparison_response_id = None;
@@ -882,12 +905,13 @@ impl CodexHttpV1Encoder {
             },
             Some(native_function_tools(exact_tools)?),
         );
-        if !self.ark_caching_enabled() {
+        if !self.session_caching_enabled() {
             return request.encode_with_input_and_instructions_bounded(input, instructions, limit);
         }
 
         request.store = true;
-        request.caching = Some(ArkCaching::Enabled);
+        request.caching = (self.options.session_caching == Some(ResponsesSessionCaching::Ark))
+            .then_some(ArkCaching::Enabled);
         let input = if previous_response_id.is_none() && !instructions.is_empty() {
             let mut values = Vec::with_capacity(input.len() + 1);
             values.push(serde_json::json!({
@@ -1566,7 +1590,7 @@ mod tests {
         assert_eq!(body["store"], false);
         assert!(body.get("caching").is_none());
         assert!(body.get("previous_response_id").is_none());
-        assert!(configured.ark_caching_enabled());
+        assert!(configured.session_caching_enabled());
         let ordinary: Value = serde_json::from_slice(
             &configured
                 .encode_frame_request_bounded(&[], "", &[], usize::MAX)
@@ -1588,7 +1612,7 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(!default.ark_caching_enabled());
+        assert!(!default.session_caching_enabled());
         let ordinary: Value = serde_json::from_slice(
             &default
                 .encode_frame_request_bounded(&[], "system", &[], usize::MAX)
@@ -1603,14 +1627,14 @@ mod tests {
         assert!(ordinary.get("previous_response_id").is_none());
 
         let enabled = ark_encoder(true);
-        assert!(enabled.ark_caching_enabled());
+        assert!(enabled.session_caching_enabled());
         for body in [
             enabled.encode_request(&CanonicalTranscript::new()).unwrap(),
             enabled
                 .encode_summary_request_bounded(&[], "summarize", 64, usize::MAX)
                 .unwrap(),
             enabled
-                .without_ark_caching()
+                .without_session_caching()
                 .encode_frame_request_bounded(&[], "system", &[], usize::MAX)
                 .unwrap(),
         ] {

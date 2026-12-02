@@ -1113,6 +1113,12 @@ JSON body，包括历史、私有 artifact、instructions 和工具定义。两�
 require_parameters)?)` 提供 typed OpenRouter `provider` 设置，默认省略该字段；eligible endpoints 和
 preference order 保留完整 endpoint slug（包括 `/us` 等 variant suffix）。这些设置随前台、continuation
 和后台/forced 摘要请求发送，并计入完整 HTTP body 的字节计量与上下文估算。
+`with_dashscope_caching(true)` 选择 DashScope Responses Session 缓存，前台发送
+`x-dashscope-session-cache: enable`，使用 `store:true` 和 `previous_response_id` 继续已完成的远端前缀。
+`with_ark_caching(true)` 保持 Ark 的 JSON `caching.type=enabled` 扩展。两者共用既有 cursor、
+ephemeral 和 Temporary 生命周期，最后一次 caching builder 选择提供商。默认不启用 Session 缓存。
+摘要、Decision 和无可复用远端父节点的 ephemeral 请求不启用 Session 缓存。DashScope 如需关闭
+思考，调用方仍显式选择 `CodexReasoning::none()`。
 `AsyncOpenAiTransportConfig::new(api_base, api_key)` 只接收连接参数，transport 不持有或覆盖窗口。
 默认 transport 保留 300 秒的请求总时限；`with_timeouts(connect, request, read)` 可显式设置总时限。
 `with_stream_timeouts(connect, read)` 清除请求总时限，仅限制连接建立和连续无网络数据的时间。
