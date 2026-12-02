@@ -632,6 +632,26 @@ impl Media {
         }
     }
 
+    pub(super) fn settle_context_only_tool_turn(&mut self) {
+        // The native response already finished, and its real tool receipts
+        // have now been acknowledged. A correlated text caller otherwise waits
+        // forever for the continuation deliberately omitted by this policy.
+        // Resolve only that waiting completed-tool turn, retaining its actual
+        // response ID/text; no synthetic audio or model output is produced.
+        if let Some(turn) = self.text_turn.as_mut().filter(|turn| {
+            turn.continuation && turn.response_id.is_none() && turn.terminal.is_none()
+        }) {
+            turn.continuation = false;
+            turn.terminal = Some(QwenRealtimeTextReply {
+                response_id: turn.last_response_id.clone(),
+                text: turn.text.clone(),
+                status: QwenRealtimeResponseStatus::Completed,
+                error: None,
+            });
+        }
+        self.settle_text_turn();
+    }
+
     fn observe_text_turn(&mut self, event: &Value) {
         let Some(mut turn) = self.text_turn.take() else {
             return;

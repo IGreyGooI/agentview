@@ -2842,6 +2842,119 @@ async fn send_tool_reply(socket: &mut WebSocketStream<TcpStream>) {
     finish_tool_reply(socket).await;
 }
 
+#[tokio::test]
+async fn context_only_native_receipts_keep_microphone_live_without_creating_speech() {
+    for formal_text in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}/api-ws/v1/realtime", listener.local_addr().unwrap());
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (receipt_tx, receipt_rx) = oneshot::channel();
+        let (pcm_tx, pcm_rx) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let mut socket = accept_session(&listener).await;
+            let initial = receive(&mut socket).await;
+            acknowledge_update(&mut socket, &initial).await;
+            receive_repeated_instruction(&mut socket).await;
+            ready_tx.send(()).unwrap();
+            if formal_text {
+                let input = receive_user_text(&mut socket).await;
+                acknowledge_item(&mut socket, &input).await;
+                assert_eq!(receive(&mut socket).await["type"], "response.create");
+            } else {
+                send_input(&mut socket, "document-request").await;
+            }
+            send_tool_reply(&mut socket).await;
+            let next = receive_context_update(&mut socket).await;
+            acknowledge_update(&mut socket, &next).await;
+            let receipt = receive(&mut socket).await;
+            assert_eq!(receipt["item"]["type"], "function_call_output");
+            assert_eq!(receipt["item"]["call_id"], "call_status");
+            assert_eq!(
+                serde_json::from_str::<Value>(receipt["item"]["output"].as_str().unwrap()).unwrap(),
+                json!({"generation":0})
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), socket.next())
+                    .await
+                    .is_err()
+            );
+            acknowledge_item(&mut socket, &receipt).await;
+            receive_repeated_instruction(&mut socket).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), socket.next())
+                    .await
+                    .is_err(),
+                "context-only receipt must not create or cancel a response"
+            );
+            receipt_tx.send(()).unwrap();
+            // The same admitted microphone remains available after the silent
+            // receipt; the following actual user turn still answers normally.
+            assert_eq!(receive_audio(&mut socket).await, [11, 0, 12, 0]);
+            pcm_tx.send(()).unwrap();
+            send_input(&mut socket, "next-user-input").await;
+            send_audio_reply(
+                &mut socket,
+                "after-document",
+                "after-document-answer",
+                "继续回答新问题。",
+                &[1, 0],
+                None,
+            )
+            .await;
+            await_session_close(&mut socket).await;
+        });
+        let probe = RefreshProbe::default();
+        let root = probe.clone();
+        let provider = text_voice_provider(&endpoint).with_context_only_tools(["report_status"]);
+        let (mut application, input, mut events) = QwenRealtimeVoiceApplication::mount(
+            move || refreshable_assistant(root.clone()),
+            provider,
+        )
+        .unwrap();
+        let operation = async {
+            ready_rx.await.unwrap();
+            let turn = if formal_text {
+                Some(
+                    input
+                        .submit_text_with_correlation("document", "把文稿交付微信")
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            receipt_rx.await.unwrap();
+            if let Some(turn) = turn {
+                let completed = tokio::time::timeout(DEADLINE, turn.completed())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(completed.response_id, "response_status");
+                assert!(completed.text.is_empty());
+                assert_eq!(completed.status, QwenRealtimeResponseStatus::Completed);
+            }
+            input.append_pcm16(&[11, 0, 12, 0]).await.unwrap();
+            pcm_rx.await.unwrap();
+            loop {
+                if matches!(events.next_event().await.unwrap(),QwenRealtimeAudioEvent::ResponseEnded{response_id,..} if response_id=="after-document")
+                {
+                    break;
+                }
+            }
+            input.finish().await.unwrap();
+        };
+        let (outcome, ()) = tokio::time::timeout(DEADLINE, async {
+            tokio::join!(application.run(), operation)
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.unwrap(), ReactionOutcome::Completed);
+        assert_eq!(probe.calls.lock().unwrap().len(), 1);
+        application.shutdown().await.unwrap();
+        peer.await.unwrap();
+    }
+}
+
 async fn finish_tool_reply(socket: &mut WebSocketStream<TcpStream>) {
     let item = json!({
         "id": "item_status", "object": "realtime.item", "type": "function_call",

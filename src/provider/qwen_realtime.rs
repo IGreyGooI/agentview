@@ -11,7 +11,7 @@ mod voiceprint;
 mod wire_observation;
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     num::{NonZeroU128, NonZeroU64},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -107,6 +107,7 @@ pub struct QwenRealtimeProvider {
     media: Option<Media>,
     mode: Mode,
     follow_up: bool,
+    context_only_tools: HashSet<String>,
     context_frame_pending: bool,
     voiceprint_audio_urls: Vec<QwenRealtimeVoiceprintAudioUrl>,
     retain_text_conversation: bool,
@@ -164,6 +165,7 @@ impl QwenRealtimeProvider {
             media: None,
             mode: Mode::Text,
             follow_up: false,
+            context_only_tools: HashSet::new(),
             context_frame_pending: false,
             voiceprint_audio_urls: Vec::new(),
             retain_text_conversation: false,
@@ -179,6 +181,22 @@ impl QwenRealtimeProvider {
     /// This opt-in does not change either audio mode or the default text port.
     pub fn with_retained_text_conversation(mut self) -> Self {
         self.retain_text_conversation = true;
+        self
+    }
+
+    /// Return these native tool receipts without starting another voice reply.
+    ///
+    /// This is an explicit Smart Turn v2 policy for actions such as delivering
+    /// a document to another client. The real call-bound ToolOutput and current
+    /// Frame are still sent and acknowledged. A batch containing any ordinary
+    /// tool or non-tool input keeps normal continuation. Manual audio and text
+    /// mode keep their existing behavior. Names come from application config,
+    /// never from tool arguments or tool-result content.
+    pub fn with_context_only_tools(
+        mut self,
+        names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.context_only_tools = names.into_iter().map(Into::into).collect();
         self
     }
 
@@ -420,6 +438,66 @@ struct Retained {
     output: Vec<CanonicalInputItem>,
 }
 
+fn context_only_receipts(
+    replay: &[CanonicalInputItem],
+    staged: &[CanonicalInputItem],
+    names: &HashSet<String>,
+) -> bool {
+    // The runtime supplies closed, typed canonical call/result identities.
+    // Do not infer policy from result JSON or let one silent receipt suppress
+    // another ordinary action's continuation. Unknown calls/non-tool inputs
+    // preserve generation; only an entirely opted-in result batch is silent.
+    !staged.is_empty()
+        && staged.iter().all(|item| {
+            let CanonicalInputItem::ToolResult { call_id, .. } = item else {
+                return false;
+            };
+            replay.iter().rev().find_map(|item| match item {
+                CanonicalInputItem::ToolCall {
+                    call_id: known,
+                    name,
+                    ..
+                } if known == call_id => Some(names.contains(name)),
+                _ => None,
+            }) == Some(true)
+        })
+}
+
+#[cfg(test)]
+mod context_only_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_unknown_and_non_tool_inputs_keep_normal_generation() {
+        let names = HashSet::from(["deliver_document".to_owned()]);
+        let calls = [
+            CanonicalInputItem::tool_call("document", "deliver_document", "{}").unwrap(),
+            CanonicalInputItem::tool_call("lookup", "lookup_sources", "{}").unwrap(),
+        ];
+        let document = CanonicalInputItem::tool_result("document", "accepted").unwrap();
+        let lookup = CanonicalInputItem::tool_result("lookup", "found").unwrap();
+        let unknown = CanonicalInputItem::tool_result("unknown", "accepted").unwrap();
+        assert!(context_only_receipts(
+            &calls,
+            std::slice::from_ref(&document),
+            &names
+        ));
+        assert!(!context_only_receipts(
+            &calls,
+            &[document.clone(), lookup],
+            &names
+        ));
+        assert!(!context_only_receipts(
+            &calls,
+            &[document.clone(), unknown],
+            &names
+        ));
+        assert!(!context_only_receipts(&calls, &calls, &names));
+        assert!(!context_only_receipts(&calls, &[], &names));
+        assert!(!context_only_receipts(&calls, &[document], &HashSet::new()));
+    }
+}
+
 #[async_trait]
 impl ReactionPort for QwenRealtimeProvider {
     fn supports_context_refresh(&self) -> bool {
@@ -470,6 +548,13 @@ impl ReactionPort for QwenRealtimeProvider {
             &self.voiceprint_audio_urls,
         )?;
         let tool_feedback = self.follow_up || !frame.submission().staged_inputs().is_empty();
+        let context_only_receipts = self.mode == Mode::SmartTurnV2
+            && context_only_receipts(
+                frame.submission().replay(),
+                frame.submission().staged_inputs(),
+                &self.context_only_tools,
+            );
+        let request_tool_response = tool_feedback && !context_only_receipts;
         let optional_context = self.context_frame_pending && !tool_feedback;
         let mut response_bytes = if self.mode.audio() {
             ResponseBytes::StreamingAudio
@@ -522,6 +607,7 @@ impl ReactionPort for QwenRealtimeProvider {
                 response_bytes,
                 created,
                 tool_feedback,
+                request_tool_response,
                 self.mode,
                 revision,
                 optional_context,
@@ -545,7 +631,7 @@ impl ReactionPort for QwenRealtimeProvider {
             Decoder::default()
         };
         let discard_session = !self.mode.audio() && ephemeral && !self.retain_text_conversation;
-        let expect_immediate_response = self.mode != Mode::SmartTurnV2 || tool_feedback;
+        let expect_immediate_response = self.mode != Mode::SmartTurnV2 || request_tool_response;
         let in_flight = InFlight {
             provider: self,
             pending: Some(pending),
@@ -665,6 +751,7 @@ async fn start_response(
     mut bytes: ResponseBytes,
     created: Option<Value>,
     tool_feedback: bool,
+    request_tool_response: bool,
     mode: Mode,
     revision: FrameRevision,
     optional_context: bool,
@@ -844,7 +931,17 @@ async fn start_response(
             }
         }
     }
-    let ordinary_generation = mode != Mode::SmartTurnV2 || tool_feedback;
+    let ordinary_generation = mode != Mode::SmartTurnV2 || request_tool_response;
+    if tool_feedback && !request_tool_response {
+        // The application explicitly marked every correlated native call in
+        // this batch as a context-only action. Its actual receipts have now
+        // passed the ordinary item ACK boundary. Settle a waiting text caller
+        // without creating speech; queued microphone/user/cue work keeps its
+        // normal independent ownership and remains available below.
+        if let Some(media) = &mut session.media {
+            media.settle_context_only_tool_turn();
+        }
+    }
     // The server can accept user audio forwarded on the former Frame while
     // this context awaits its ACKs. A buffered automatic response or a live
     // utterance owns that turn; drop only this optional generation intent.

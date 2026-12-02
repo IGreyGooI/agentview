@@ -1512,6 +1512,12 @@ port 交付当前 Frame 并收到其配置和输入回执后，才向 Smart Turn
 提交和起答。该次回复的 canonical 输出沿用当前 exchange 的 FrameRevision，媒体事件携带 Qwen
 response ID。正常 `response.done` 之后重新准备并交付下一 Frame，函数输出通过该 Frame 回传，
 随后由 port 请求续答。流式音频独立投递，文本和工具在该次回复完成时才进入 canonical history。
+应用可显式配置 `QwenRealtimeProvider::with_context_only_tools(names)`，让指定原生工具仅交付回执和
+当前 Frame：Smart Turn v2 中，本批 staged input 全部是这些已知 canonical ToolCall 对应的
+ToolResult 时，仍按原 call ID 发送真实回执并等待 ACK，但不因该工具批次发送 `response.create`。
+混合普通工具、未知调用或非工具输入保留普通续答；文本及 manual audio 模式保持原行为。
+等待原工具响应的 correlated text caller 在回执 ACK 后以原 response ID 和实际正文正常结算。
+该选项不改变调用执行、历史留存、失败处理，也不抑制独立的下一次用户输入或显式回应请求。
 被插话取消的回复结束当前 exchange，并在同一个连接上交付下一 Frame。Component 可以通过
 语音 handle 请求取消指定回复，provider 拒绝只返回给请求者，后续音频和回复继续处理。
 会话开始后保留 `#[system_once]` 快照。需要随下一 Frame 更新的说明由普通 developer projection
