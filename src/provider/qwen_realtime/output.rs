@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
+use super::error::Error;
 use serde::{Deserialize, Deserializer};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::component::execution::{
     ProviderFact, ProviderOutputKey, ProviderToolCall, ReactionPortFault, ReactionPortFaultCode,
@@ -125,15 +126,17 @@ impl Decoder {
         self.response_id.is_some()
     }
 
-    pub(super) fn on_event(
-        &mut self,
-        event: Value,
-    ) -> Result<Vec<ProviderFact>, ReactionPortFault> {
+    pub(super) fn on_event(&mut self, event: Value) -> Result<Vec<ProviderFact>, Error> {
         if self.complete {
             return Err(protocol());
         }
         match string(&event, "type")? {
-            "error" => return Err(server_error(&event["error"])),
+            "error" => {
+                return Err(Error::PeerError {
+                    fault: server_error(&event["error"]),
+                    event,
+                })
+            }
             "response.created" => self.response_created(&event)?,
             "response.output_item.added" => self.output_added(&event)?,
             "response.text.delta" => self.delta(&event, Some(ContentKind::Text))?,
@@ -165,7 +168,7 @@ impl Decoder {
         self.release_ready()
     }
 
-    fn response_created(&mut self, event: &Value) -> Result<(), ReactionPortFault> {
+    fn response_created(&mut self, event: &Value) -> Result<(), Error> {
         let response = &event["response"];
         let id = identity(response, "id")?;
         if self.response_id.is_some() || string(response, "status")? != "in_progress" {
@@ -175,26 +178,24 @@ impl Decoder {
         Ok(())
     }
 
-    fn response_matches(&self, event: &Value) -> Result<(), ReactionPortFault> {
+    fn response_matches(&self, event: &Value) -> Result<(), Error> {
         if self.response_id.as_deref() != Some(identity(event, "response_id")?) {
-            return Err(protocol());
+            return Err(protocol_check("response_id_mismatch", json!({})));
         }
         Ok(())
     }
 
-    fn output_added(&mut self, event: &Value) -> Result<(), ReactionPortFault> {
+    fn output_added(&mut self, event: &Value) -> Result<(), Error> {
         self.response_matches(event)?;
         let index = index(event, "output_index")?;
         let item: WireItem = decode(&event["item"])?;
         self.register_output(index, item, true)
     }
 
-    fn register_output(
-        &mut self,
-        index: u64,
-        item: WireItem,
-        added: bool,
-    ) -> Result<(), ReactionPortFault> {
+    // Qwen owns output registration across item-added/completed boundaries.
+    // Duplicate indices/IDs or changed kind would attach text/tools to another
+    // output; these existing rejections still terminate this reaction.
+    fn register_output(&mut self, index: u64, item: WireItem, added: bool) -> Result<(), Error> {
         if item.id().is_empty()
             || self.outputs.contains_key(&index)
             || self
@@ -257,11 +258,14 @@ impl Decoder {
         Ok(())
     }
 
+    // A received chunk must name the registered response/item/content owner.
+    // Otherwise it could append another reply or tool to this output. Preserve
+    // the existing reaction failure and expose its concrete source check.
     fn output_mut(
         &mut self,
         event: &Value,
         content_kind: Option<ContentKind>,
-    ) -> Result<(u64, &mut Output), ReactionPortFault> {
+    ) -> Result<(u64, &mut Output), Error> {
         self.response_matches(event)?;
         let output_index = index(event, "output_index")?;
         let output = self.outputs.get_mut(&output_index).ok_or_else(protocol)?;
@@ -282,11 +286,7 @@ impl Decoder {
         Ok((output_index, output))
     }
 
-    fn delta(
-        &mut self,
-        event: &Value,
-        content_kind: Option<ContentKind>,
-    ) -> Result<(), ReactionPortFault> {
+    fn delta(&mut self, event: &Value, content_kind: Option<ContentKind>) -> Result<(), Error> {
         let delta = string(event, "delta")?;
         let stream_text = !self.interruptible;
         let (index, output) = self.output_mut(event, content_kind)?;
@@ -306,12 +306,15 @@ impl Decoder {
         Ok(())
     }
 
+    // The provider emits one done value for the registered stream. A duplicate
+    // done or mismatched body currently fails this reaction; this patch records
+    // its source without changing that existing deferred consistency policy.
     fn value_done(
         &mut self,
         event: &Value,
         content_kind: Option<ContentKind>,
         field: &str,
-    ) -> Result<(), ReactionPortFault> {
+    ) -> Result<(), Error> {
         let value = match event.get(field) {
             Some(Value::String(value)) => Some(value.as_str()),
             None | Some(Value::Null) if content_kind == Some(ContentKind::Audio) => None,
@@ -327,7 +330,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn audio_event(&mut self, event: &Value, done: bool) -> Result<(), ReactionPortFault> {
+    fn audio_event(&mut self, event: &Value, done: bool) -> Result<(), Error> {
         if !done {
             string(event, "delta")?;
         }
@@ -339,7 +342,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn content_part(&mut self, event: &Value, done: bool) -> Result<(), ReactionPortFault> {
+    fn content_part(&mut self, event: &Value, done: bool) -> Result<(), Error> {
         let part: WireContent = decode(&event["part"])?;
         validate_content(&part, self.audio)?;
         let (_, output) = self.output_mut(event, Some(part.kind))?;
@@ -363,7 +366,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn output_done(&mut self, event: &Value) -> Result<(), ReactionPortFault> {
+    fn output_done(&mut self, event: &Value) -> Result<(), Error> {
         if self.response_id.is_none() && self.outputs.is_empty() {
             self.response_id = Some(identity(event, "response_id")?.to_owned());
         }
@@ -376,7 +379,11 @@ impl Decoder {
         self.seal_output(index, item)
     }
 
-    fn seal_output(&mut self, index: u64, item: WireItem) -> Result<(), ReactionPortFault> {
+    // Only the registered completed message/call can seal this output. The
+    // provider may emit it before response.done in noninterruptible mode; a
+    // different identity or executable call would commit the wrong action.
+    // Existing failures terminate this reaction and now keep their source.
+    fn seal_output(&mut self, index: u64, item: WireItem) -> Result<(), Error> {
         let output = self.outputs.get_mut(&index).ok_or_else(protocol)?;
         if output.sealed || output.item.id() != item.id() {
             return Err(protocol());
@@ -442,7 +449,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn release_ready(&mut self) -> Result<Vec<ProviderFact>, ReactionPortFault> {
+    fn release_ready(&mut self) -> Result<Vec<ProviderFact>, Error> {
         let mut facts = Vec::new();
         while let Some(output) = self.outputs.get_mut(&self.next_output) {
             facts.extend(output.pending.drain(..));
@@ -454,7 +461,11 @@ impl Decoder {
         Ok(facts)
     }
 
-    fn response_done(&mut self, event: &Value) -> Result<Vec<ProviderFact>, ReactionPortFault> {
+    // Qwen owns the terminal response envelope, while this decoder holds facts
+    // already admitted from incremental events. Wrong IDs/order/kinds could
+    // finalize a different output or repeat a call; current checks end this
+    // reaction on failure. Text-only equality policy remains unchanged here.
+    fn response_done(&mut self, event: &Value) -> Result<Vec<ProviderFact>, Error> {
         let response = &event["response"];
         let response_id = identity(response, "id")?;
         if self.response_id.is_none() && self.outputs.is_empty() {
@@ -469,7 +480,10 @@ impl Decoder {
             return Ok(vec![ProviderFact::ReactionCompleted { primary_text: None }]);
         }
         if status != "completed" {
-            return Err(server_error(&response["status_details"]["error"]));
+            return Err(Error::PeerError {
+                fault: server_error(&response["status_details"]["error"]),
+                event: event.clone(),
+            });
         }
         let items: Vec<WireItem> = decode(&response["output"])?;
         if self
@@ -504,7 +518,7 @@ impl Decoder {
     }
 }
 
-fn validate_value(output: &Output, value: Option<&str>) -> Result<(), ReactionPortFault> {
+fn validate_value(output: &Output, value: Option<&str>) -> Result<(), Error> {
     if (output.value_done_seen && output.value_done.as_deref() != value)
         || (output.saw_delta && Some(output.delta.as_str()) != value)
         || output
@@ -512,7 +526,19 @@ fn validate_value(output: &Output, value: Option<&str>) -> Result<(), ReactionPo
             .as_ref()
             .is_some_and(|part| part.text.as_deref() != value)
     {
-        return Err(protocol());
+        // The provider owns all incremental/done bodies for one typed output.
+        // This existing equality check currently terminates the reaction when
+        // those representations differ; this patch records the exact check and
+        // lengths before preserving that behavior for the later policy change.
+        return Err(protocol_check(
+            "output_value_mismatch",
+            json!({
+                "streamed_bytes":output.delta.len(),"final_bytes":value.map(str::len),
+                "delta_differs":output.saw_delta && Some(output.delta.as_str())!=value,
+                "done_differs":output.value_done_seen && output.value_done.as_deref()!=value,
+                "part_differs":output.part_done.as_ref().is_some_and(|part|part.text.as_deref()!=value),
+            }),
+        ));
     }
     Ok(())
 }
@@ -525,22 +551,25 @@ fn expected_status(added: bool) -> &'static str {
     }
 }
 
-fn validate_content(content: &WireContent, audio: bool) -> Result<(), ReactionPortFault> {
+fn validate_content(content: &WireContent, audio: bool) -> Result<(), Error> {
     if content.kind == ContentKind::Audio && !audio {
         return Err(protocol());
     }
     Ok(())
 }
 
-fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, ReactionPortFault> {
-    serde_json::from_value(value.clone()).map_err(|_| protocol())
+fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, Error> {
+    serde_json::from_value(value.clone()).map_err(Error::OutputJson)
 }
 
-fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, ReactionPortFault> {
-    value.get(key).and_then(Value::as_str).ok_or_else(protocol)
+fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, Error> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| protocol_check("required_string_field", json!({"field":key})))
 }
 
-fn identity<'a>(value: &'a Value, key: &str) -> Result<&'a str, ReactionPortFault> {
+fn identity<'a>(value: &'a Value, key: &str) -> Result<&'a str, Error> {
     let value = string(value, key)?;
     if value.is_empty() {
         return Err(protocol());
@@ -548,15 +577,20 @@ fn identity<'a>(value: &'a Value, key: &str) -> Result<&'a str, ReactionPortFaul
     Ok(value)
 }
 
-fn index(value: &Value, key: &str) -> Result<u64, ReactionPortFault> {
-    value.get(key).and_then(Value::as_u64).ok_or_else(protocol)
+fn index(value: &Value, key: &str) -> Result<u64, Error> {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| protocol_check("required_unsigned_index", json!({"field":key})))
 }
 
-fn protocol() -> ReactionPortFault {
-    ReactionPortFault::terminal(
-        ReactionPortFaultCode::Protocol,
-        ReactionPortFaultReason::ResponseProtocol,
-    )
+#[track_caller]
+fn protocol() -> Error {
+    protocol_check("output_shape_or_state", json!({}))
+}
+#[track_caller]
+fn protocol_check(check: &'static str, details: Value) -> Error {
+    Error::protocol(check, true, details)
 }
 
 pub(super) fn server_error(error: &Value) -> ReactionPortFault {

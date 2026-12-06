@@ -1,19 +1,14 @@
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     pin::Pin,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::Arc,
     task::{Context, Poll},
 };
 
 use futures::{Sink, Stream};
 use tokio_tungstenite::tungstenite::{protocol::CloseFrame, Error as WsError, Message};
 
-use super::transport;
-
-static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+use super::{diagnostics::Diagnostics, transport};
 
 /// Direction of an actual Qwen WebSocket text message at the SDK transport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,22 +58,50 @@ impl WireDiagnostics {
 pub(super) struct ObservedSocket {
     inner: transport::Socket,
     diagnostics: Option<WireDiagnostics>,
+    local: Diagnostics,
 }
 
 impl ObservedSocket {
+    #[cfg(test)]
     pub(super) fn new(inner: transport::Socket, observer: Option<Arc<WireObserver>>) -> Self {
+        Self::with_diagnostics(inner, observer, Diagnostics::new(None))
+    }
+    pub(super) fn with_diagnostics(
+        inner: transport::Socket,
+        observer: Option<Arc<WireObserver>>,
+        local: Diagnostics,
+    ) -> Self {
         Self {
             inner,
             diagnostics: observer.map(|observer| WireDiagnostics {
                 observer,
-                connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+                connection_id: local.connection_id(),
                 sequence: 0,
             }),
+            local,
         }
     }
+    pub(super) fn diagnostics(&self) -> Diagnostics {
+        self.local.clone()
+    }
 
-    pub(super) async fn close(&mut self, frame: Option<CloseFrame>) -> Result<(), WsError> {
-        self.inner.close(frame).await
+    pub(super) async fn close(
+        &mut self,
+        frame: Option<CloseFrame>,
+    ) -> Result<(), super::error::Error> {
+        match self.inner.close(frame).await {
+            Ok(()) => {
+                self.local.finish(super::error::Error::LocalShutdown);
+                Ok(())
+            }
+            Err(source) => {
+                let fault = self.local.finish(super::error::Error::WebSocket {
+                    operation: "write_close",
+                    source,
+                });
+                Err(fault.into())
+            }
+        }
     }
 }
 
@@ -131,7 +154,10 @@ mod tests {
     use super::*;
     use futures::{SinkExt, StreamExt};
     use reqwest::{header::HeaderValue, Client};
-    use std::sync::{atomic::AtomicUsize, Mutex};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
     use url::Url;

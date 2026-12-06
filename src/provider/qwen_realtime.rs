@@ -1,6 +1,8 @@
 //! Alibaba Cloud Qwen Realtime WebSocket text, tools and audio.
 
 mod audio;
+mod diagnostics;
+mod error;
 pub(crate) mod media;
 mod output;
 mod request;
@@ -41,6 +43,8 @@ pub use audio::{
     QwenRealtimeAudioEvent, QwenRealtimeResponseStatus, QWEN_REALTIME_INPUT_SAMPLE_RATE_HZ,
     QWEN_REALTIME_MAX_INPUT_CHUNK_BYTES, QWEN_REALTIME_OUTPUT_SAMPLE_RATE_HZ,
 };
+use diagnostics::Diagnostics;
+use error::Error;
 use media::Media;
 pub use media::{QwenRealtimeMediaEvents, QwenRealtimeMediaInput, QwenRealtimeServerEvents};
 use output::Decoder;
@@ -262,9 +266,12 @@ impl QwenRealtimeProvider {
         let endpoint = self.endpoint.clone();
         let authorization = self.authorization.clone();
         let observer = self.wire_observer.clone();
+        let diagnostics = Diagnostics::new(self.media.as_ref().map(Media::event_sender));
         async move {
-            let socket = transport::connect(&client, &endpoint, authorization).await?;
-            Ok(Socket::new(socket, observer))
+            match transport::observed::connect(&client, &endpoint, authorization).await {
+                Ok(socket) => Ok(Socket::with_diagnostics(socket, observer, diagnostics)),
+                Err(error) => Err(diagnostics.finish(error)),
+            }
         }
         .boxed()
     }
@@ -372,7 +379,8 @@ impl Session {
         bytes: &mut ResponseBytes,
         event: Value,
         count: usize,
-    ) -> Result<Value, Fault> {
+    ) -> Result<Value, Error> {
+        self.socket.diagnostics().received(&event);
         let (event, count) = match &mut self.media {
             Some(media) => media.admit(event, count)?,
             None => (event, count),
@@ -382,7 +390,7 @@ impl Session {
         Ok(event)
     }
 
-    fn poll_context_response_boundary(&mut self, bytes: &mut ResponseBytes) -> Result<bool, Fault> {
+    fn poll_context_response_boundary(&mut self, bytes: &mut ResponseBytes) -> Result<bool, Error> {
         // PCM sent before the Frame may already have opened a turn at Qwen.
         // Consume ready VAD/response events before writing an optional cue or
         // its create command. Once voice owns the turn, keep its facts bound
@@ -393,7 +401,9 @@ impl Session {
                 .as_ref()
                 .is_some_and(Media::has_pending_user_text)
         {
-            let Some(event) = transport::receive_unbounded(&mut self.socket).now_or_never() else {
+            let Some(event) =
+                transport::observed::receive_unbounded(&mut self.socket).now_or_never()
+            else {
                 return Ok(false);
             };
             let (event, count) = event?;
@@ -532,7 +542,15 @@ impl ReactionPort for QwenRealtimeProvider {
             // The existing session cannot safely represent this exact input.
             // Ask the runtime to prepare a Full Frame without consuming receipts.
             if self.mode.audio() {
-                return Err(transport::protocol_fault().into());
+                let error = transport::observed::protocol_error(
+                    "frame_replay_mismatch",
+                    serde_json::json!({}),
+                );
+                let fault = error.fault();
+                if let Some(retained) = &self.retained {
+                    retained.session.socket.diagnostics().report(&error);
+                }
+                return Err(fault.into());
             }
             self.lose_continuity();
             return Err(SubmitFault::ContinuityChanged);
@@ -563,8 +581,15 @@ impl ReactionPort for QwenRealtimeProvider {
         };
         let fresh = if matches!(frame.basis(), FrameBasis::Full) {
             let mut socket = self.connect().await?;
-            let created = response_bytes.receive(&mut socket).await?;
-            let id = session_id(&created, "session.created", self.model.id())?.to_owned();
+            let diagnostics = socket.diagnostics();
+            let created = response_bytes
+                .receive(&mut socket)
+                .await
+                .map_err(|error| diagnostics.finish(error))?;
+            diagnostics.received(&created);
+            let id = session_id(&created, "session.created", self.model.id())
+                .map_err(|error| diagnostics.finish(error))?
+                .to_owned();
             self.session_id.send_replace(Some(id.clone()));
             Some((
                 Session {
@@ -587,6 +612,14 @@ impl ReactionPort for QwenRealtimeProvider {
         // The first poll that can send Frame content returns the fact stream
         // in the same poll. Preceding awaits only establish a WebSocket.
         let revision = frame.revision();
+        let diagnostics = fresh
+            .as_ref()
+            .map(|(session, _)| session.socket.diagnostics())
+            .or_else(|| {
+                self.retained
+                    .as_ref()
+                    .map(|r| r.session.socket.diagnostics())
+            });
         let mut fresh = fresh;
         let mut commands = Some(commands);
         let (mut started, first) = futures::future::poll_fn(|cx| {
@@ -596,6 +629,9 @@ impl ReactionPort for QwenRealtimeProvider {
             let retained = self.retained.take();
             let fresh = fresh.take().map(|(mut session, created)| {
                 session.media = self.media.take();
+                if let Some(media) = &mut session.media {
+                    media.bind_diagnostics(session.socket.diagnostics());
+                }
                 (session, Some(created))
             });
             let (session, created) = fresh
@@ -634,6 +670,7 @@ impl ReactionPort for QwenRealtimeProvider {
         let expect_immediate_response = self.mode != Mode::SmartTurnV2 || request_tool_response;
         let in_flight = InFlight {
             provider: self,
+            diagnostics,
             pending: Some(pending),
             session: None,
             response_bytes,
@@ -662,7 +699,7 @@ impl ReactionPort for QwenRealtimeProvider {
         let retained = self
             .retained
             .as_mut()
-            .ok_or_else(transport::protocol_fault)?;
+            .ok_or_else(transport::observed::protocol_fault)?;
         if let Some(media) = &mut retained.session.media {
             media.settle_text_turn();
             media.prepare_text_frame();
@@ -691,6 +728,7 @@ impl ReactionPort for QwenRealtimeProvider {
             .expect("voice session has media")
             .wait_for_turn(&mut session.socket)
             .await;
+        let result = result.map_err(|error| session.socket.diagnostics().finish(error));
         if let Err(fault) = result {
             self.terminal = Some(Fault::terminal(fault.code(), fault.reason()));
         }
@@ -723,23 +761,35 @@ enum ResponseBytes {
 }
 
 impl ResponseBytes {
-    async fn receive(&mut self, socket: &mut Socket) -> Result<Value, Fault> {
-        let (event, bytes) = transport::receive(socket).await?;
+    async fn receive(&mut self, socket: &mut Socket) -> Result<Value, Error> {
+        let (event, bytes) = transport::observed::receive(socket).await?;
+        socket.diagnostics().received(&event);
         self.admit(event, bytes)
     }
 
-    fn admit(&mut self, event: Value, bytes: usize) -> Result<Value, Fault> {
+    fn admit(&mut self, event: Value, bytes: usize) -> Result<Value, Error> {
         // The provider sends voice incrementally over the same socket that
         // carries microphone input. Cumulative bytes can grow during valid
         // playback, so only text reactions enforce a total response budget.
+        // The local text-byte limit currently fails this reaction; record its
+        // name/count without changing that deferred business behavior.
         if let Self::Text(total) = self {
+            let observed = total.saturating_add(bytes);
             *total = total
                 .checked_add(bytes)
                 .filter(|bytes| *bytes <= MAX_TEXT_RESPONSE_BYTES)
-                .ok_or_else(|| Fault::retryable(Code::Limit, Reason::OutputLimit))?;
+                .ok_or_else(|| Error::Limit {
+                    name: "text_response_bytes",
+                    limit: MAX_TEXT_RESPONSE_BYTES,
+                    observed,
+                    fault: Fault::retryable(Code::Limit, Reason::OutputLimit),
+                })?;
         }
         if event["type"] == "error" {
-            return Err(output::server_error(&event["error"]));
+            return Err(Error::PeerError {
+                fault: output::server_error(&event["error"]),
+                event,
+            });
         }
         Ok(event)
     }
@@ -755,7 +805,7 @@ async fn start_response(
     mode: Mode,
     revision: FrameRevision,
     optional_context: bool,
-) -> Result<StartedResponse, Fault> {
+) -> Result<StartedResponse, Error> {
     let first_frame = created.is_some();
     if let (Some(media), Some(created)) = (&mut session.media, created) {
         media.observe(&created)?;
@@ -768,7 +818,7 @@ async fn start_response(
     let context_response = context_instruction.is_some();
     let mut user_text = session.media.as_mut().and_then(Media::take_prepared_text);
     session.context_setup = optional_context || deferred_context;
-    transport::send(&mut session.socket, commands.update).await?;
+    transport::observed::send(&mut session.socket, commands.update).await?;
     let updated = match next_ack(
         &mut bytes,
         &mut session,
@@ -858,7 +908,7 @@ async fn start_response(
                 response_requested: false,
             });
         }
-        return Err(transport::protocol_fault());
+        return Err(transport::observed::protocol_fault());
     }
     let mut rejected_items = 0usize;
     for item in commands.items {
@@ -995,7 +1045,7 @@ async fn start_response(
                         .as_mut()
                         .expect("text media")
                         .begin_text_response(request, event_id.clone());
-                    transport::send(
+                    transport::observed::send(
                         &mut session.socket,
                         serde_json::json!({
                             "type":"response.create", "event_id":event_id,
@@ -1099,7 +1149,7 @@ async fn start_response(
         } else {
             r#"{"type":"response.create"}"#.to_owned()
         };
-        transport::send(&mut session.socket, event).await?;
+        transport::observed::send(&mut session.socket, event).await?;
     }
     if context_response {
         session.observe_context_response(
@@ -1132,8 +1182,8 @@ async fn delete_optional_context_item(
     session: &mut Session,
     bytes: &mut ResponseBytes,
     id: &str,
-) -> Result<(), Fault> {
-    transport::send(
+) -> Result<(), Error> {
+    transport::observed::send(
         &mut session.socket,
         serde_json::json!({
             "type":"conversation.item.delete", "item_id":id,
@@ -1164,9 +1214,9 @@ async fn create_item(
     bytes: &mut ResponseBytes,
     item: String,
     optional: bool,
-) -> Result<Option<String>, Fault> {
-    let envelope: Value = serde_json::from_str(&item).map_err(|_| transport::protocol_fault())?;
-    transport::send(&mut session.socket, item).await?;
+) -> Result<Option<String>, Error> {
+    let envelope: Value = serde_json::from_str(&item)?;
+    transport::observed::send(&mut session.socket, item).await?;
     let Some(ack) = next_ack(
         bytes,
         session,
@@ -1191,7 +1241,7 @@ async fn create_item(
             session.observe_context_refresh_rejected("item_ack", "conversation.item.created");
             Ok(None)
         }
-        None => Err(transport::protocol_fault()),
+        None => Err(transport::observed::protocol_fault()),
     }
 }
 
@@ -1201,9 +1251,9 @@ async fn next_ack(
     expected: &str,
     expected_item: Option<&Value>,
     optional: bool,
-) -> Result<Option<Value>, Fault> {
+) -> Result<Option<Value>, Error> {
     loop {
-        let (event, count) = transport::receive(&mut session.socket).await?;
+        let (event, count) = transport::observed::receive(&mut session.socket).await?;
         // An invalid optional update is refused by the provider while the
         // WebSocket remains usable. Drop only that context command; never turn
         // its refusal into cancellation of the already accepted voice stream.
@@ -1258,7 +1308,7 @@ async fn next_ack(
             }
             Some("rate_limits.updated") => {}
             Some(kind) if session.media.is_some() && !kind.starts_with("response.") => {}
-            _ => return Err(transport::protocol_fault()),
+            _ => return Err(transport::observed::protocol_fault()),
         }
     }
 }
@@ -1268,19 +1318,20 @@ fn media_event(kind: &str) -> bool {
         || kind.starts_with("conversation.item.input_audio_transcription.")
 }
 
-fn session_id<'a>(event: &'a Value, expected: &str, model: &str) -> Result<&'a str, Fault> {
+fn session_id<'a>(event: &'a Value, expected: &str, model: &str) -> Result<&'a str, Error> {
     if event["type"] != expected || event["session"]["model"] != model {
-        return Err(transport::protocol_fault());
+        return Err(transport::observed::protocol_fault());
     }
     event["session"]["id"]
         .as_str()
         .filter(|id| !id.is_empty())
-        .ok_or_else(transport::protocol_fault)
+        .ok_or_else(transport::observed::protocol_fault)
 }
 
 struct InFlight<'a> {
     provider: &'a mut QwenRealtimeProvider,
-    pending: Option<BoxFuture<'static, Result<StartedResponse, Fault>>>,
+    diagnostics: Option<Diagnostics>,
+    pending: Option<BoxFuture<'static, Result<StartedResponse, Error>>>,
     session: Option<Session>,
     response_bytes: ResponseBytes,
     expect_immediate_response: bool,
@@ -1317,7 +1368,11 @@ impl InFlight<'_> {
                 }
                 None
             }
-            Err(fault) => {
+            Err(error) => {
+                let fault = match &self.diagnostics {
+                    Some(d) => d.finish(error),
+                    None => error.fault(),
+                };
                 self.settled = true;
                 self.provider.lose_continuity();
                 if fault.kind() == ReactionPortFaultKind::Terminal {
@@ -1328,7 +1383,7 @@ impl InFlight<'_> {
         }
     }
 
-    async fn read_fact(&mut self) -> Result<Option<ProviderFact>, Fault> {
+    async fn read_fact(&mut self) -> Result<Option<ProviderFact>, Error> {
         if let Some(pending) = self.pending.take() {
             let StartedResponse {
                 session,
@@ -1457,7 +1512,17 @@ impl InFlight<'_> {
             {
                 event["response"]["status"] = Value::String("cancelled".into());
             }
+            let admission = match event["type"].as_str() {
+                Some("response.created") => Some(
+                    serde_json::json!({"type":"response.created","response":{"id":event["response"]["id"]}}),
+                ),
+                Some("response.done") => Some(serde_json::json!({"type":"response.done"})),
+                _ => None,
+            };
             self.facts.extend(self.decoder.on_event(event)?);
+            if let (Some(diagnostics), Some(event)) = (&self.diagnostics, admission) {
+                diagnostics.admitted(&event);
+            }
             if self.decoder.is_complete() {
                 let cleanup = self.cleanup_context(false).await;
                 if let Err(fault) = cleanup {
@@ -1471,9 +1536,12 @@ impl InFlight<'_> {
                         .is_some_and(|s| s.retain_text_conversation)
                     {
                         self.discard_session = true;
+                        if let Some(session) = &self.session {
+                            session.socket.diagnostics().report(&fault);
+                        }
                         tracing::warn!(event = "qwen_text_context_cleanup_unconfirmed",
                             provider_session_id = self.session.as_ref().map(|s| s.id.as_str()),
-                            code = ?fault.code(), reason = ?fault.reason());
+                            code = ?fault.fault().code(), reason = ?fault.fault().reason());
                     } else {
                         return Err(fault);
                     }
@@ -1482,7 +1550,7 @@ impl InFlight<'_> {
         }
     }
 
-    async fn cleanup_context(&mut self, optional: bool) -> Result<(), Fault> {
+    async fn cleanup_context(&mut self, optional: bool) -> Result<(), Error> {
         let session = self.session.as_mut().expect("live session");
         if let Some(media) = &mut session.media {
             self.transient.extend(media.take_spoken_items());
@@ -1512,7 +1580,7 @@ impl InFlight<'_> {
         // facts with this exact Frame; never terminate media or silently route
         // their native calls through the following render's callbacks.
         for id in items {
-            transport::send(
+            transport::observed::send(
                 &mut session.socket,
                 serde_json::json!({
                     "type": "conversation.item.delete", "item_id": id
@@ -1546,7 +1614,7 @@ impl InFlight<'_> {
                         "conversation.item.deleted",
                     );
                 } else if session.retain_text_conversation || ack.is_some() {
-                    return Err(transport::protocol_fault());
+                    return Err(transport::observed::protocol_fault());
                 }
             }
         }

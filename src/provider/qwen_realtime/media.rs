@@ -18,10 +18,12 @@ use crate::component::execution::{
 
 use super::{
     audio::{AudioDecoder, QwenRealtimeAudioEvent, QwenRealtimeResponseStatus},
+    error::Error,
     text::{
         ActiveTextTurn, ContextReplacementOrigin, TextCorrelations, TextRequest, MAX_TEXT_BYTES,
     },
-    transport, Mode, QwenRealtimeTextReply, Socket,
+    transport::observed as transport,
+    Mode, QwenRealtimeTextReply, Socket,
 };
 
 const INPUT_CAPACITY: usize = 32;
@@ -184,27 +186,48 @@ impl QwenRealtimeMediaInput {
 pub struct QwenRealtimeMediaEvents {
     typed: broadcast::Receiver<QwenRealtimeAudioEvent>,
     raw: broadcast::Receiver<Arc<Value>>,
+    terminal: watch::Receiver<Option<Arc<super::error::Error>>>,
 }
 
 /// Provider-owned publishers for the shared voice transport contract.
+#[derive(Clone)]
 pub(crate) struct MediaEventsSender {
     typed: broadcast::Sender<QwenRealtimeAudioEvent>,
     raw: broadcast::Sender<Arc<Value>>,
+    terminal: watch::Sender<Option<Arc<super::error::Error>>>,
 }
 
 impl MediaEventsSender {
     pub(crate) fn new() -> (Self, QwenRealtimeMediaEvents) {
         let (typed, events) = broadcast::channel(EVENT_CAPACITY);
         let (raw, server_events) = broadcast::channel(EVENT_CAPACITY);
+        let (terminal, terminal_events) = watch::channel(None);
         (
-            Self { typed, raw },
+            Self {
+                typed,
+                raw,
+                terminal,
+            },
             QwenRealtimeMediaEvents {
                 typed: events,
                 raw: server_events,
+                terminal: terminal_events,
             },
         )
     }
 
+    pub(super) fn terminate(&self, error: Arc<super::error::Error>) {
+        // Keep the original typed cause for this session. A later publisher
+        // drop must not mask it with generic StreamTransport. Queued events are
+        // drained first; a replacement session has its own terminal channel.
+        self.terminal.send_if_modified(|terminal| {
+            if terminal.is_some() {
+                return false;
+            }
+            *terminal = Some(error.clone());
+            true
+        });
+    }
     pub(crate) fn publish(&self, event: QwenRealtimeAudioEvent) {
         let _ = self.typed.send(event);
     }
@@ -215,21 +238,27 @@ impl MediaEventsSender {
 }
 
 /// An independent subscription to complete Qwen server events and local
-/// `agentview.context_*` delivery observations. Local observations carry
-/// only correlation/status metadata and are never sent to the model.
-pub struct QwenRealtimeServerEvents(broadcast::Receiver<Arc<Value>>);
+/// `agentview.context_*` delivery observations and `agentview.provider_error` /
+/// `agentview.transport_terminated` diagnostics. Local observations carry
+/// correlation/status metadata and are never sent to the model. Failure events
+/// preserve source and active-response IDs separately. Full wire capture remains
+/// opt-in through the provider's existing wire observer.
+pub struct QwenRealtimeServerEvents(
+    broadcast::Receiver<Arc<Value>>,
+    watch::Receiver<Option<Arc<super::error::Error>>>,
+);
 
 impl QwenRealtimeServerEvents {
     /// Receives the next complete JSON event. Reports lag if the reader falls behind.
     pub async fn next_event(&mut self) -> Result<Arc<Value>, Fault> {
-        self.0.recv().await.map_err(event_fault)
+        next_event(&mut self.0, &mut self.1).await
     }
 }
 
 impl QwenRealtimeMediaEvents {
     /// Receives a typed media event. Slow consumers receive a limit fault on lag.
     pub async fn next_event(&mut self) -> Result<QwenRealtimeAudioEvent, Fault> {
-        self.typed.recv().await.map_err(event_fault)
+        next_event(&mut self.typed, &mut self.terminal).await
     }
 
     /// Receives the complete JSON event from the server, including vendor extensions.
@@ -237,15 +266,51 @@ impl QwenRealtimeMediaEvents {
     /// This bounded subscription reports lag. Content can include media and
     /// conversation data.
     pub async fn next_server_event(&mut self) -> Result<Arc<Value>, Fault> {
-        self.raw.recv().await.map_err(event_fault)
+        next_event(&mut self.raw, &mut self.terminal).await
     }
 
     /// Subscribes to future server events independently of typed media playback.
     pub fn subscribe_server_events(&self) -> QwenRealtimeServerEvents {
-        QwenRealtimeServerEvents(self.raw.resubscribe())
+        QwenRealtimeServerEvents(self.raw.resubscribe(), self.terminal.clone())
     }
 }
 
+async fn next_event<T: Clone>(
+    events: &mut broadcast::Receiver<T>,
+    terminal: &mut watch::Receiver<Option<Arc<super::error::Error>>>,
+) -> Result<T, Fault> {
+    loop {
+        // The original terminal accompanies publisher shutdown. Drain accepted
+        // media and the diagnostic before returning that same classification.
+        match events.try_recv() {
+            Ok(event) => return Ok(event),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                return Err(Fault::retryable(Code::Limit, Reason::OutputLimit))
+            }
+            Err(broadcast::error::TryRecvError::Closed) => {
+                return Err(terminal
+                    .borrow()
+                    .as_ref()
+                    .map(|e| e.fault())
+                    .unwrap_or_else(closed))
+            }
+            Err(broadcast::error::TryRecvError::Empty) => {}
+        }
+        if let Some(error) = terminal.borrow().as_ref() {
+            return Err(error.fault());
+        }
+        tokio::select! {
+            biased;
+            event=events.recv() => return event.map_err(|error| match error {
+                broadcast::error::RecvError::Closed => terminal.borrow().as_ref().map(|e|e.fault()).unwrap_or_else(closed),
+                error => event_fault(error),
+            }),
+            changed=terminal.changed() => {
+                if changed.is_err() { return Err(terminal.borrow().as_ref().map(|e|e.fault()).unwrap_or_else(closed)); }
+            }
+        }
+    }
+}
 fn event_fault(error: broadcast::error::RecvError) -> Fault {
     match error {
         broadcast::error::RecvError::Closed => closed(),
@@ -261,6 +326,7 @@ pub(crate) fn closed() -> Fault {
 
 pub(super) struct Media {
     mode: Mode,
+    diagnostics: Option<super::diagnostics::Diagnostics>,
     input: mpsc::Receiver<Input>,
     controls: mpsc::Receiver<TextControl>,
     controls_closed: bool,
@@ -313,6 +379,7 @@ impl Media {
         (
             Self {
                 mode,
+                diagnostics: None,
                 input,
                 controls: control_input,
                 controls_closed: false,
@@ -357,6 +424,13 @@ impl Media {
             sender,
             media_events,
         )
+    }
+
+    pub(super) fn bind_diagnostics(&mut self, diagnostics: super::diagnostics::Diagnostics) {
+        self.diagnostics = Some(diagnostics);
+    }
+    pub(super) fn event_sender(&self) -> MediaEventsSender {
+        self.events.clone()
     }
 
     pub(super) fn subscribe_active_response(&self) -> watch::Receiver<Option<String>> {
@@ -559,7 +633,7 @@ impl Media {
         &mut self,
         socket: &mut Socket,
         request: ReplaceContextResponse,
-    ) -> Result<(), Fault> {
+    ) -> Result<(), Error> {
         // The application captured a response ID before this control reached the
         // socket owner. A response may end, or voice/text may take the next turn,
         // across that handoff. Reject only this optional request so an old cue
@@ -911,7 +985,10 @@ impl Media {
             })
     }
 
-    pub(super) fn observe(&mut self, event: &Value) -> Result<(), Fault> {
+    pub(super) fn observe(&mut self, event: &Value) -> Result<(), Error> {
+        if let Some(d) = &self.diagnostics {
+            d.received(event);
+        }
         if self.events.raw.receiver_count() > 0 {
             self.events.publish_server_event(Arc::new(event.clone()));
         }
@@ -1043,7 +1120,12 @@ impl Media {
                         return Ok(());
                     }
                     if self.pending_asr.len() >= MAX_PENDING_TRANSCRIPTIONS {
-                        return Err(Fault::retryable(Code::Limit, Reason::OutputLimit));
+                        return Err(Error::Limit {
+                            name: "pending_transcriptions",
+                            limit: MAX_PENDING_TRANSCRIPTIONS,
+                            observed: self.pending_asr.len(),
+                            fault: Fault::retryable(Code::Limit, Reason::OutputLimit),
+                        });
                     }
                     if !self.awaiting_commit || !self.pending_asr.insert(item_id.clone()) {
                         return Err(transport::protocol_fault());
@@ -1122,11 +1204,14 @@ impl Media {
             }
             self.events.publish(event);
         }
+        if let Some(d) = &self.diagnostics {
+            d.admitted(event);
+        }
         Ok(())
     }
 
     /// Waits for the next committed user utterance or the end of input.
-    pub(super) async fn wait_for_turn(&mut self, socket: &mut Socket) -> Result<bool, Fault> {
+    pub(super) async fn wait_for_turn(&mut self, socket: &mut Socket) -> Result<bool, Error> {
         if self.commit_pending {
             self.commit(socket).await?;
         }
@@ -1171,7 +1256,7 @@ impl Media {
         std::mem::take(&mut self.spoken_items)
     }
 
-    async fn drain_transcripts(&mut self, socket: &mut Socket) -> Result<(), Fault> {
+    async fn drain_transcripts(&mut self, socket: &mut Socket) -> Result<(), Error> {
         tokio::time::timeout(TRANSCRIPTION_DRAIN, async {
             while !self.pending_asr.is_empty() {
                 let (event, _) = transport::receive_unbounded(socket).await?;
@@ -1180,7 +1265,10 @@ impl Media {
             Ok(())
         })
         .await
-        .map_err(|_| Fault::retryable(Code::Unavailable, Reason::StreamTimeout))?
+        .map_err(|_| Error::Timeout {
+            operation: "transcription_drain",
+            millis: TRANSCRIPTION_DRAIN.as_millis() as u64,
+        })?
     }
 
     /// Services microphone input alongside the provider's one socket reader.
@@ -1189,7 +1277,7 @@ impl Media {
         &mut self,
         socket: &mut Socket,
         responding: bool,
-    ) -> Result<(Value, usize), Fault> {
+    ) -> Result<(Value, usize), Error> {
         loop {
             // New text can reach the queue after an earlier response.create
             // but before Qwen assigns its response ID. The socket reader keeps
@@ -1343,7 +1431,8 @@ impl Media {
                         if self.mode == Mode::ManualAudio {
                             self.buffered_bytes = self.buffered_bytes.saturating_add(audio.len());
                             if self.buffered_bytes > 4 * 1024 * 1024 {
-                                return Err(Fault::retryable(Code::Limit, Reason::RequestPreparation));
+                                return Err(Error::Limit{name:"manual_audio_buffer_bytes",limit:4*1024*1024,
+                                    observed:self.buffered_bytes,fault:Fault::retryable(Code::Limit,Reason::RequestPreparation)});
                             }
                         }
                         transport::send(socket, json!({
@@ -1395,7 +1484,9 @@ impl Media {
                             // Allow the idle driver to settle pending ASR with its own deadline.
                             if self.mode == Mode::SmartTurnV2 {
                                 // Late transcripts are observations and do not prevent shutdown.
-                                let _ = self.drain_transcripts(socket).await;
+                                if let Err(error)=self.drain_transcripts(socket).await {
+                                    socket.diagnostics().report(&error);
+                                }
                             }
                             return Ok((json!({"type": "agentview.input_finished"}), 0));
                         }
@@ -1415,7 +1506,7 @@ impl Media {
         self.interrupt_for_text = true;
     }
 
-    pub(super) fn admit(&mut self, event: Value, bytes: usize) -> Result<(Value, usize), Fault> {
+    pub(super) fn admit(&mut self, event: Value, bytes: usize) -> Result<(Value, usize), Error> {
         if self.retired_text_rejection(&event) {
             self.events.publish_server_event(Arc::new(event));
             return Ok((json!({"type":"agentview.text_create_retired"}), 0));
@@ -1595,7 +1686,7 @@ impl Media {
                     .is_some_and(|id| id.starts_with(REPLACEMENT_CANCEL_PREFIX)))
     }
 
-    async fn commit(&mut self, socket: &mut Socket) -> Result<(), Fault> {
+    async fn commit(&mut self, socket: &mut Socket) -> Result<(), Error> {
         transport::send(
             socket,
             json!({"type": "input_audio_buffer.commit"}).to_string(),
@@ -1617,12 +1708,16 @@ fn response_status(status: QwenRealtimeResponseStatus) -> &'static str {
     }
 }
 
-async fn receive(socket: &mut Socket, bounded: bool) -> Result<(Value, usize), Fault> {
-    if bounded {
+async fn receive(socket: &mut Socket, bounded: bool) -> Result<(Value, usize), Error> {
+    let result = if bounded {
         transport::receive(socket).await
     } else {
         transport::receive_unbounded(socket).await
+    };
+    if let Ok((event, _)) = &result {
+        socket.diagnostics().received(event);
     }
+    result
 }
 
 #[cfg(test)]

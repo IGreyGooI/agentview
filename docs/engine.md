@@ -2179,6 +2179,17 @@ Native Responses 的 `with_observer` 观察精确、有界的请求和响应 bod
 同时关闭该 provider session。请求连接失败的 `TransportDiagnostic` 只提供 phase、
 `is_connect`、`is_timeout` 和 elapsed milliseconds，不携带 URL 或底层错误字符串。
 
+Qwen Realtime 在既有 server-event subscription 发布本地 `agentview.provider_error` 和
+`agentview.transport_terminated`；它们不发送给模型，不要求开启完整 wire capture。每次连接尝试在升级前分配
+connection ID（握手失败也可关联）；会话、当前已接纳 response 与导致错误的 source event/response/item 分别关联。
+HTTP、WebSocket、JSON 等实际错误以私有 `thiserror` source 保留，在现有 payload-free Fault 映射
+之前生成诊断；公开订阅结束时保留首次实际错误的分类，而不是统一改为 StreamTransport。
+诊断投影不包含认证、URL 或正文，未知底层 source 仅标明其仍私下保留；安全的 I/O 类别、OS code、
+WebSocket protocol variant、Close code/reason、JSON 位置及具体本地 check 可供定位。
+同一次失败的两个事件共享 diagnostic ID；正常 local shutdown 只有 clean、nonterminal 结束记录。
+提交前拒绝及既有吞错分支只发布 nonterminal 诊断，不伪造连接关闭。本文所述观测补充不改变
+provider 既有拒绝、校验、限额、超时或恢复行为。
+
 `with_compaction_observer` 为既有摘要 worker 单独记录请求、响应与错误，避免与前台调用身份混淆。
 worker 必须完成配置的审计回执后才能发布 Ready；回执错误使候选以 `Observation` 失败，
 保留前台既有上下文。callback panic 仍按 worker panic 的取回规则原样传播。此选项不改变摘要

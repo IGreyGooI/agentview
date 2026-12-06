@@ -7,7 +7,7 @@ use crate::component::execution::{
     ReactionPortFault, ReactionPortFaultCode, ReactionPortFaultReason,
 };
 
-use super::{output::server_error, transport};
+use super::{error::Error, output::server_error, transport::observed as transport};
 
 /// Sample rate for signed little-endian mono PCM16 input.
 pub const QWEN_REALTIME_INPUT_SAMPLE_RATE_HZ: u32 = 16_000;
@@ -108,10 +108,14 @@ impl AudioDecoder {
         self.active_response.as_deref()
     }
 
+    // Qwen's typed response ID owns all audio/transcript chunks until done.
+    // An out-of-owner chunk or malformed PCM would play another reply's bytes
+    // or invalid samples. Existing failures end this session; this change only
+    // preserves their source for diagnostics, including their actual check.
     pub(super) fn decode(
         &mut self,
         event: &Value,
-    ) -> Result<Option<QwenRealtimeAudioEvent>, ReactionPortFault> {
+    ) -> Result<Option<QwenRealtimeAudioEvent>, Error> {
         let kind = string(event, "type")?;
         let decoded = match kind.as_str() {
             "input_audio_buffer.committed" => QwenRealtimeAudioEvent::InputCommitted {
@@ -144,7 +148,12 @@ impl AudioDecoder {
                     error: server_error(&event["error"]),
                 }
             }
-            "error" => return Err(server_error(&event["error"])),
+            "error" => {
+                return Err(Error::PeerError {
+                    fault: server_error(&event["error"]),
+                    event: event.clone(),
+                })
+            }
             "response.created" => {
                 let response_id = identity(&event["response"], "id")?;
                 if self.active_response.is_some()
@@ -185,7 +194,10 @@ impl AudioDecoder {
             | "response.text.done" => {
                 let response_id = identity(event, "response_id")?;
                 if self.active_response.as_deref() != Some(response_id.as_str()) {
-                    return Err(transport::protocol_fault());
+                    return Err(transport::protocol_error(
+                        "audio_response_id_mismatch",
+                        serde_json::json!({}),
+                    ));
                 }
                 let item_id = identity(event, "item_id")?;
                 let content_index = event
@@ -261,15 +273,17 @@ pub(super) fn encode_pcm16(pcm16: &[u8]) -> Result<String, ReactionPortFault> {
     Ok(STANDARD.encode(pcm16))
 }
 
-fn string(value: &Value, key: &str) -> Result<String, ReactionPortFault> {
+fn string(value: &Value, key: &str) -> Result<String, Error> {
     value
         .get(key)
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .ok_or_else(transport::protocol_fault)
+        .ok_or_else(|| {
+            transport::protocol_error("required_string_field", serde_json::json!({"field":key}))
+        })
 }
 
-fn identity(value: &Value, key: &str) -> Result<String, ReactionPortFault> {
+fn identity(value: &Value, key: &str) -> Result<String, Error> {
     let value = string(value, key)?;
     if value.is_empty() {
         return Err(transport::protocol_fault());
