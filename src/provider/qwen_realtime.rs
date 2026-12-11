@@ -685,6 +685,7 @@ impl ReactionPort for QwenRealtimeProvider {
             announced_frame: false,
             context_boundary: false,
             transient: Vec::new(),
+            context_cue: None,
         };
         Ok(Box::pin(stream::unfold(
             in_flight,
@@ -850,6 +851,7 @@ async fn start_response(
                 session,
                 bytes,
                 transient: Vec::new(),
+                context_cue: None,
                 started: true,
                 rejected_frame,
                 response_requested: false,
@@ -903,6 +905,7 @@ async fn start_response(
                 session,
                 bytes,
                 transient: Vec::new(),
+                context_cue: None,
                 started: true,
                 rejected_frame,
                 response_requested: false,
@@ -926,6 +929,7 @@ async fn start_response(
                     session,
                     bytes,
                     transient: Vec::new(),
+                    context_cue: None,
                     started: false,
                     rejected_frame: None,
                     response_requested: false,
@@ -1139,7 +1143,7 @@ async fn start_response(
                     event_id.clone(),
                     session.id.clone(),
                     revision,
-                    context_cue,
+                    context_cue.clone(),
                 );
                 if let Some(instruction) = context_instruction.take() {
                     media.begin_text_response(instruction, event_id.clone());
@@ -1172,6 +1176,7 @@ async fn start_response(
         session,
         bytes,
         transient,
+        context_cue,
         started: true,
         rejected_frame: None,
         response_requested,
@@ -1204,6 +1209,7 @@ struct StartedResponse {
     session: Session,
     bytes: ResponseBytes,
     transient: Vec<String>,
+    context_cue: Option<String>,
     started: bool,
     rejected_frame: Option<FrameRevision>,
     response_requested: bool,
@@ -1345,6 +1351,7 @@ struct InFlight<'a> {
     announced_frame: bool,
     context_boundary: bool,
     transient: Vec<String>,
+    context_cue: Option<String>,
 }
 
 impl InFlight<'_> {
@@ -1389,6 +1396,7 @@ impl InFlight<'_> {
                 session,
                 bytes,
                 transient,
+                context_cue,
                 started,
                 rejected_frame,
                 response_requested,
@@ -1396,6 +1404,7 @@ impl InFlight<'_> {
             self.session = Some(session);
             self.response_bytes = bytes;
             self.transient = transient;
+            self.context_cue = context_cue;
             self.expect_immediate_response |= response_requested;
             if let Some(revision) = rejected_frame {
                 self.revision = revision;
@@ -1463,6 +1472,9 @@ impl InFlight<'_> {
                         )
                         .await?;
                         self.transient.retain(|item| item != id);
+                        if self.context_cue.as_deref() == Some(id) {
+                            self.context_cue = None;
+                        }
                     }
                 }
                 continue;
@@ -1550,19 +1562,62 @@ impl InFlight<'_> {
         }
     }
 
+    fn has_continuing_tool_calls(&self) -> bool {
+        // Why check: A proactive response on a woken session (offline feedback
+        // or scheduled notice) may own the session's ONLY `role: "user"` item
+        // (`context_cue` / `spoken_items`). When that response emitted a native
+        // tool call whose receipt triggers a follow-up `response.create`,
+        // deleting that user cue at `response.done` before the tool
+        // continuation runs leaves Qwen's conversation with zero user messages,
+        // causing Qwen to reject `response.create` with `invalid_value` and
+        // terminate the live session. Defer user-cue deletion until the
+        // continuation completes with no further continuing tool calls.
+        let continuing = |name: &str| {
+            self.provider.mode != Mode::SmartTurnV2
+                || !self.provider.context_only_tools.contains(name)
+        };
+        self.output.iter().any(|item| {
+            matches!(item, CanonicalInputItem::ToolCall { name, .. } if continuing(name))
+        }) || self.facts.iter().any(|fact| {
+            matches!(fact, ProviderFact::ToolCall { call, .. } if continuing(call.name()))
+        })
+    }
+
     async fn cleanup_context(&mut self, optional: bool) -> Result<(), Error> {
+        let defer_user_cues = !optional && self.has_continuing_tool_calls();
         let session = self.session.as_mut().expect("live session");
-        if let Some(media) = &mut session.media {
-            self.transient.extend(media.take_spoken_items());
+        if !defer_user_cues {
+            if let Some(media) = &mut session.media {
+                self.transient.extend(media.take_spoken_items());
+            }
         }
-        // A failed optional delete stays owned until the next ordinary reply
-        // ends. A silent context refresh is not a retry/recovery boundary.
-        let pending_cues = if optional {
+        // A failed optional delete or a deferred tool-continuation user cue
+        // stays owned until the next ordinary reply settles without pending
+        // tool calls. A silent context refresh is not a retry/recovery boundary.
+        let pending_cues = if optional || defer_user_cues {
             Vec::new()
         } else {
             std::mem::take(&mut session.pending_context_cues)
         };
         let mut items = std::mem::take(&mut self.transient);
+        if defer_user_cues {
+            let owned_cue = self.context_cue.take();
+            items.retain(|id| {
+                let is_user_cue = owned_cue.as_deref() == Some(id.as_str())
+                    || session
+                        .media
+                        .as_ref()
+                        .is_some_and(|media| media.owns_context_cue(id));
+                if is_user_cue {
+                    session.retain_context_cue(id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        } else {
+            self.context_cue = None;
+        }
         for id in &pending_cues {
             if !items.contains(id) {
                 items.push(id.clone());

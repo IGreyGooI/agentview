@@ -4200,6 +4200,153 @@ async fn proactive_notifications_wait_for_the_next_frame_and_keep_streaming_micr
 }
 
 #[tokio::test]
+async fn proactive_context_response_retains_user_cue_across_native_tool_continuation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/api-ws/v1/realtime", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut socket = accept_session(&listener).await;
+        let initial = receive(&mut socket).await;
+        acknowledge_update(&mut socket, &initial).await;
+        receive_repeated_instruction(&mut socket).await;
+
+        let cue = receive_user_text(&mut socket).await;
+        let mut cue_item = cue["item"].clone();
+        cue_item["id"] = json!("item_proactive_user_cue");
+        send(
+            &mut socket,
+            json!({"type":"conversation.item.created", "item":cue_item}),
+        )
+        .await;
+        let generate = receive(&mut socket).await;
+        assert_eq!(generate["type"], "response.create");
+        assert!(generate["event_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("context_response_"));
+
+        // First proactive reply calls a native tool that requires continuation.
+        send(
+            &mut socket,
+            json!({"type":"response.created", "response":{
+                "id":"response_status", "status":"in_progress", "output":[],
+            }}),
+        )
+        .await;
+        finish_tool_reply(&mut socket).await;
+
+        let mut user_cue_alive = true;
+        let mut receipt_delivered = false;
+        loop {
+            let event = receive(&mut socket).await;
+            match event["type"].as_str().unwrap() {
+                "session.update" => acknowledge_update(&mut socket, &event).await,
+                "conversation.item.delete" => {
+                    assert_ne!(
+                        event["item_id"], "item_proactive_user_cue",
+                        "user context_cue must remain in Qwen conversation until tool continuation completes"
+                    );
+                    send(
+                        &mut socket,
+                        json!({"type":"conversation.item.deleted", "item_id":event["item_id"]}),
+                    )
+                    .await;
+                }
+                "conversation.item.create" => {
+                    if event["item"]["type"] == "function_call_output" {
+                        assert_eq!(event["item"]["call_id"], "call_status");
+                        receipt_delivered = true;
+                    }
+                    acknowledge_item(&mut socket, &event).await;
+                }
+                "response.create" => {
+                    assert!(receipt_delivered);
+                    assert!(
+                        user_cue_alive,
+                        "Qwen rejects response.create when no user message remains in conversation"
+                    );
+                    break;
+                }
+                other => panic!("unexpected tool continuation command {other}"),
+            }
+        }
+
+        // Tool continuation finishes with a plain spoken summary (no more tool calls).
+        send_audio_reply(
+            &mut socket,
+            "response_proactive_tool_summary",
+            "item_proactive_tool_summary",
+            "详细清单已经整理好了。",
+            &[1, 0, 2, 0],
+            None,
+        )
+        .await;
+
+        // Once continuation finishes without further tool calls, the deferred user cue MUST be deleted.
+        let mut deleted_ids = Vec::new();
+        loop {
+            let event = receive(&mut socket).await;
+            match event["type"].as_str().unwrap() {
+                "conversation.item.delete" => {
+                    let id = event["item_id"].as_str().unwrap().to_owned();
+                    if id == "item_proactive_user_cue" {
+                        user_cue_alive = false;
+                    }
+                    deleted_ids.push(id.clone());
+                    send(
+                        &mut socket,
+                        json!({"type":"conversation.item.deleted", "item_id":id}),
+                    )
+                    .await;
+                    if !user_cue_alive {
+                        break;
+                    }
+                }
+                other => panic!("expected cleanup delete after continuation, got {other}"),
+            }
+        }
+        assert!(
+            deleted_ids.iter().any(|id| id == "item_proactive_user_cue"),
+            "deferred user context_cue must be cleaned up after continuation completes: {deleted_ids:?}"
+        );
+        await_session_close(&mut socket).await;
+    });
+
+    let probe = RefreshProbe::default();
+    let root_probe = probe.clone();
+    let (mut app, input, mut events) = QwenRealtimeVoiceApplication::mount(
+        move || refreshable_assistant(root_probe.clone()),
+        text_voice_provider(&endpoint),
+    )
+    .unwrap();
+    let operation = async {
+        input
+            .queue_context_response("offline-shrimp-result", "汇报后台检索结果并提交结构化文稿。")
+            .await
+            .unwrap();
+        let mut ended = 0;
+        while ended < 2 {
+            if let QwenRealtimeAudioEvent::ResponseEnded { status, .. } =
+                events.next_event().await.unwrap()
+            {
+                assert_eq!(status, QwenRealtimeResponseStatus::Completed);
+                ended += 1;
+            }
+        }
+        input.finish().await.unwrap();
+    };
+    let (outcome, ()) =
+        tokio::time::timeout(DEADLINE, async { tokio::join!(app.run(), operation) })
+            .await
+            .unwrap();
+    assert_eq!(outcome.unwrap(), ReactionOutcome::Completed);
+    app.shutdown().await.unwrap();
+    tokio::time::timeout(DEADLINE, server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn expired_notice_acks_do_not_replace_frame_item_acks_or_interrupt_user_replies() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}/api-ws/v1/realtime", listener.local_addr().unwrap());
@@ -4341,3 +4488,4 @@ async fn expired_notice_acks_do_not_replace_frame_item_acks_or_interrupt_user_re
     assert_eq!(texts.len(), 2);
     assert_ne!(texts[0].1, texts[1].1);
 }
+
