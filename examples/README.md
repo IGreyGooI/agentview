@@ -26,8 +26,17 @@ including silence, with `append_pcm16` while `app.run()` drives the session.
 Smart Turn v2 detects speech boundaries, commits audio, and starts replies.
 After `response.done`, AgentView renders the next Frame and submits any tool
 results on the same WebSocket. Microphone audio continues during playback.
-When Qwen interrupts a reply, discard queued PCM for the cancelled response ID
-on `ResponseEnded` and continue playing audio from the next response.
+When Qwen interrupts or preempts a reply, discard queued PCM for the cancelled
+response ID on `ResponseEnded` and continue playing audio from the next
+response. Components can update `Signal` state and use `use_frame_refresh()`
+(`request` for silent refresh, `request_and_respond` to steer after the current
+reply, and `interrupt_and_respond` / `replace_context_response` to interrupt an
+active reply), or call `submit_text*` to interrupt with formal text. On Smart
+Turn v2 voice auto-replies where Qwen rejects `response.cancel`, AgentView
+automatically falls back to direct `conversation.item.create` + `response.create`
+preemption, emits `ResponseEnded(old_id, Cancelled)` before `ResponseStarted`
+even when Qwen omits the old `response.done`, and ignores late trailing chunks
+from the retired response without dropping the WebSocket.
 `QwenRealtimeMediaEvents::next_event` yields typed media events, including
 24 kHz PCM16 output, and `next_server_event` yields the full server JSON,
 including provider extensions. Both subscriptions report lag to slow consumers.

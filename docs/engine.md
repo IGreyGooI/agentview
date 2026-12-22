@@ -287,10 +287,11 @@ hook 等待期间继续仲裁定向中断、Component exit 和 task panic；丢�
 `use_reaction_completion` 在每个有限 Frame exchange 正常结算时运行，事件来源携带该 Frame 的
 revision。其状态更新先完成 post-reconcile，再进入会话 hook。
 
-`use_frame_refresh()` 为 Component 提供绑定挂载的显式交付句柄。异步业务事件先写 Signal，再按事件意图调用
-`request()` 静默交付，`request_and_respond(correlation, instruction)` 交付后回复，或
-`interrupt_and_respond(response_id, instruction)` 取消指定回复后交付并回复。当前 Qwen Smart Turn v2
-提供此能力。调用成功表示请求已入本地队列，实际交付由 provider 事件报告。旧挂载的句柄在请求入口失效。
+`use_frame_refresh()` 为 Component 提供绑定挂载的显式交付句柄。异步业务事件先写 Signal，再按事件意图调用：
+- `request()`：静默交付更新后的上下文（不触发新回复）；
+- `request_and_respond(correlation, instruction)`：保留当前回答并在其终态后交付更新后的上下文再发起接续回复（steer）；
+- `interrupt_and_respond(response_id, instruction)`：针对指定活跃回复先尝试取消或直接抢占，再交付更新后的上下文并发起替换回复（interrupt）。
+当前 Qwen Smart Turn v2 提供此能力。调用成功表示请求已入本地队列，实际交付由 provider 事件报告。旧挂载的句柄在请求入口失效。
 
 Qwen Smart Turn v2 的 `QwenRealtimeVoiceInput::refresh_context()` 是显式的上下文交付控制。
 应用先更新 Component Signal，再调用它；普通 Signal 写入仍只触发本地投影刷新。
@@ -310,26 +311,41 @@ ephemeral developer projection，在后续授权的 Frame 中重新声明当前�
 自身 ACK 后发送一次 `response.create`；与已需执行的 native tool 续轮合并，不额外重复生成。
 临时指令在该回复结束后删除；用户在插入阶段抢先开始一轮时，删除本次指令并跳过可选生成。
 相关客户端拒绝只丢弃这次可选控制，不关闭既有语音。后续普通 Frame 不携带该一次性指令。
-`interrupt_and_respond` 由 socket reader 确认目标回复仍在生成，取消完成后将新上下文交给正常 Frame 流程。
-旧回复已结束、取消被拒绝或用户输入取得会话时，丢弃这次替换。Qwen 的 `response.cancel` 无 response ID 参数，
-SDK 先处理已到达的服务端事件，并以当前可见的回复 ID 校验目标。服务端仍可能在校验和处理取消之间推进。
+`interrupt_and_respond`（底层对应 `QwenRealtimeVoiceInput::replace_context_response`）由 socket reader 确认目标回复仍在生成，先发送 `response.cancel`：
+- 若当前回复为手动/主动回复且取消成功，待 `response.done(cancelled)` 后将新上下文交给正常 Frame 流程并起答；
+- 若当前回复为 Qwen Smart Turn v2 语音自动回复，服务端会拒绝 `response.cancel`（`param == "response.cancel"`）并继续播报原回复；此时只要目标回复仍活跃且期间无新的用户语音或正式文字介入，SDK 不再丢弃替换，而是记录 `agentview.context_replacement_preempting` 并立即推进下一 Frame（`session.update` + 上下文 item + 一次性 `role=user` 指令 + `response.create`）直接抢占旧回复。
+- 旧回复已结束、已被后续回复取代或用户输入取得会话时，仍丢弃本次替换。Qwen 的 `response.cancel` 无 response ID 参数，SDK 先处理已到达的服务端事件，并以当前可见的回复 ID 校验目标；服务端仍可能在校验和处理取消之间推进。
 
-raw media 订阅中的 `agentview.context_refresh_applied/incomplete/rejected` 与
-`agentview.context_response_requested/skipped` 是本地交付观测，独立于 tracing filter，
-只含 provider session、opaque Frame revision、固定原因和计数，不携带上下文、任务结果或指令正文。
+raw media 订阅中的 `agentview.context_refresh_applied/incomplete/rejected`、
+`agentview.context_response_requested/skipped`、`agentview.context_replacement_preempting`、
+`agentview.text_response_preempting`、`agentview.response_preempted` 与
+`agentview.stale_response_event_ignored` 是本地交付与协议观测，独立于 tracing filter，
+只含 provider session、opaque Frame revision、response ID、固定原因和计数，不携带上下文、任务结果或指令正文。
 
 同一 Qwen 语音 Application 通过 `submit_text(text)` 或
 `submit_text_with_correlation(correlation, text)` 接纳正式文字。它经既有 Component 的有界入口，
 在同一 Reaction、WebSocket 和正常 Frame 边界发送 `role=user`、原样 `input_text`；相同文字的
 两次提交仍是两个独立输入。正式文字优先于尚未开始的完成通知；已有回答先收到 `response.cancel`，
-待该回答的终态后再交付新文字。若用户语音抢先，已确认的文字项继续保留，等待语音终态后起答，
+若取消成功则待该回答的终态后再交付新文字；若 Smart Turn v2 语音自动回复拒绝 `response.cancel` 且当前
+无正在进行的麦克风语音，则发布 `agentview.text_response_preempting` 并立即以用户文字
+`conversation.item.create` + `response.create` 抢占旧回复（若此时麦克风正在说话，则待 `turn_invalid`
+或该轮语音结束后再进入抢占）。若用户语音抢先，已确认的文字项继续保留，等待语音终态后起答，
 不重复插入 user item；没有可确证归属的自动语音回答不会绑定到文字回执。
 Component 的 `use_future` 分别推进有界麦克风入口与有界文字控制入口；暂停麦克风交付或连续
 收到 provider 音频不能挡住文字取消控制。两条入口仍由同一 socket owner 串行交付，麦克风
 原有的响应终态边界保持不变。Finish 先等待文字控制转交，再沿麦克风队列正常结束输入。
 只有 socket 的 `response.cancel` 写入成功后，raw 订阅才发布
 `agentview.text_response_cancel_sent` 并携带被取消的旧 `response_id`；这证明命令已发送，
-最终是否取消仍取同一 response 的真实终态，不以本地停止播放代替 provider 取消。
+最终是否取消仍取同一 response 的真实终态（或隐式抢占结算），不以本地停止播放代替 provider 取消。
+
+Qwen Smart Turn v2 在被新 `response.create` 抢占时，通常不会补发旧回复的 `response.done`，而是直接下发
+新回复的 `response.created`（随后可能仍有少量旧回复残余 delta 或迟到的 `response.done`）。SDK 对此采取
+非破坏性观测处理而非协议断连：当活跃回复未结束即收到新回复的 `response.created` 时，先以
+`QwenRealtimeResponseStatus::Cancelled` 收口旧回复（依次发布旧回复的 `ResponseEnded(..., Cancelled)`、
+观测事件 `agentview.response_preempted` 与新回复的 `ResponseStarted`），并将旧 `response_id` 记入有界
+`retired_responses`（容量 32）；后续迟到的已退役回复音频、转写、output item 或 `response.done` 仅记录
+`agentview.stale_response_event_ignored` 并安全丢弃，不污染新回复也不断开 WebSocket。真正畸形载荷或从未
+启动过的未知 `response_id` 仍保持协议错误处理。
 
 `submit_text*` 与 `respond_with_correlation(correlation, trusted_instruction)` 等待实际 item ACK
 和首个 `response.created`，返回带真实 `item_id`、`response_id` 的 `QwenRealtimeTextTurn`。

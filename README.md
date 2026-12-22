@@ -445,9 +445,39 @@ does not roll back facts that were already admitted.
 Provider wire continuation, response identifiers, prompt-cache artifacts,
 wire compaction, HTTP payloads, and tokenizer limits remain private to the
 port. A port cannot mutate shared canonical history or the retained Component
-projection. The public providers include native Responses, Debug, and External
-`ReactionPort` implementations. OpenAI integrations use the Responses API;
-Chat Completions is retained as a private compatibility implementation.
+projection. The public providers include native Responses, Qwen Realtime
+(text and Smart Turn v2 voice), Debug, and External `ReactionPort`
+implementations. OpenAI integrations use the Responses API; Chat Completions is
+retained as a private compatibility implementation.
+
+### Realtime Voice Steer And Interruption (Qwen Smart Turn v2)
+
+`QwenRealtimeVoiceApplication::mount(root, provider)` runs a persistent voice
+WebSocket driven by Component state and exposes `QwenRealtimeVoiceInput` and
+`QwenRealtimeMediaEvents`. Components update `Signal` state (for example inside
+`#[developer(ephemeral, repeat)]`) and coordinate delivery via
+`use_frame_refresh()`:
+
+- **Silent refresh**: `refresh.request().await` (`input.refresh_context().await`)
+  delivers updated context at the next idle boundary without starting a reply.
+- **Steer after current reply**: `refresh.request_and_respond(correlation, instruction).await`
+  (`input.refresh_context_and_respond*`) waits for the current reply to finish,
+  refreshes context, and triggers one follow-up reply.
+- **Interrupt active reply**: `refresh.interrupt_and_respond(response_id, instruction).await`
+  (`input.replace_context_response`) targets `refresh.active_response_id()?`.
+  `input.submit_text*` likewise interrupts an active reply with formal user text.
+  Both probe `response.cancel` first; when Qwen Smart Turn v2 rejects
+  `response.cancel` on a voice auto-reply, AgentView falls back automatically to
+  direct Frame refresh + `conversation.item.create` + `response.create`
+  preemption while no newer user turn has intervened.
+
+When Qwen preempts an open reply directly with a new `response.created` (without
+emitting `response.done` for the old reply), AgentView keeps the WebSocket live,
+synthesizes `ResponseEnded { response_id: old_id, status: Cancelled }` before
+`ResponseStarted` for the new reply, and observes and ignores late trailing
+chunks for retired responses (`agentview.response_preempted`,
+`agentview.stale_response_event_ignored`). See [HELP.md](HELP.md#realtime-voice-steer-interrupt-and-text-preemption),
+[docs/engine.md](docs/engine.md), and [examples/README.md](examples/README.md#qwen-realtime).
 
 ## Live Examples
 

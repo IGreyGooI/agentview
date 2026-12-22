@@ -109,6 +109,13 @@ impl WireItem {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ResponseCreatedAction<'a> {
+    Start(&'a str),
+    Duplicate(&'a str),
+    Preempt { preempted: String, next: &'a str },
+}
+
 impl Decoder {
     pub(super) fn with_audio(interruptible: bool) -> Self {
         Self {
@@ -124,6 +131,68 @@ impl Decoder {
 
     pub(super) fn has_started(&self) -> bool {
         self.response_id.is_some()
+    }
+
+    pub(super) fn response_id(&self) -> Option<&str> {
+        self.response_id.as_deref()
+    }
+
+    // Why check: Qwen sends `response.created` when opening a reply, and during
+    // `smart_turn_v2` preemption emits the replacement `response.created`
+    // without closing the prior response via `response.done`. `InFlight` owns
+    // the Frame boundary between those two replies. Validating `id` and
+    // `"in_progress"` first preserves structural protocol errors on malformed
+    // payloads, while classifying `Preempt` lets `InFlight` close the old
+    // reaction cleanly and buffer the new `response.created` for the next
+    // `InFlight` instead of dropping the WebSocket.
+    pub(super) fn classify_response_created<'a>(
+        &self,
+        event: &'a Value,
+    ) -> Result<ResponseCreatedAction<'a>, Error> {
+        let response = &event["response"];
+        let id = identity(response, "id")?;
+        if string(response, "status")? != "in_progress" {
+            return Err(protocol());
+        }
+        Ok(match self.response_id.as_deref() {
+            None => ResponseCreatedAction::Start(id),
+            Some(active) if active == id => ResponseCreatedAction::Duplicate(id),
+            Some(active) => ResponseCreatedAction::Preempt {
+                preempted: active.to_owned(),
+                next: id,
+            },
+        })
+    }
+
+    pub(super) fn finish_preempted(&mut self) -> Vec<ProviderFact> {
+        self.complete = true;
+        let mut facts = Vec::new();
+        // Why check: In non-interruptible modes, `delta()` streams `TextDelta`
+        // facts before `response.done`, opening `primary_text` in reaction
+        // admission. Closing a preempted reaction without sealing that open
+        // key would fail `OpenTextAtCompletion`. Seal only an already-streamed
+        // open message key; interruptible `SmartTurnV2` never pre-streams text
+        // or unconfirmed tool calls and completes cleanly with `None`.
+        if !self.interruptible {
+            if let Some(output) = self.outputs.get_mut(&self.next_output) {
+                let key = ProviderOutputKey::new(self.next_output);
+                if !output.sealed && self.primary_text == Some(key) {
+                    output.sealed = true;
+                    facts.push(ProviderFact::TextSealed {
+                        output: key,
+                        phase: None,
+                        text: output.delta.clone(),
+                    });
+                }
+            }
+        }
+        let primary_text = if self.interruptible {
+            None
+        } else {
+            self.primary_text
+        };
+        facts.push(ProviderFact::ReactionCompleted { primary_text });
+        facts
     }
 
     pub(super) fn on_event(&mut self, event: Value) -> Result<Vec<ProviderFact>, Error> {
@@ -1004,5 +1073,84 @@ mod tests {
                 "type": "audio", "transcript": "Ready.", "text": "Different."
             }))]))
             .is_err());
+    }
+
+    #[test]
+    fn preempted_decoder_classifies_new_response_created_and_seals_streamed_output_cleanly() {
+        let mut interruptible = Decoder::with_audio(true);
+        interruptible
+            .on_event(json!({
+                "type": "response.created",
+                "response": {"id": "resp-1", "status": "in_progress"}
+            }))
+            .unwrap();
+        let next_created = json!({
+            "type": "response.created",
+            "response": {"id": "resp-2", "status": "in_progress"}
+        });
+        assert_eq!(
+            interruptible
+                .classify_response_created(&next_created)
+                .unwrap(),
+            ResponseCreatedAction::Preempt {
+                preempted: "resp-1".to_owned(),
+                next: "resp-2",
+            }
+        );
+        assert_eq!(
+            interruptible.finish_preempted(),
+            vec![ProviderFact::ReactionCompleted { primary_text: None }]
+        );
+        assert!(interruptible.is_complete());
+
+        let mut streamed = Decoder::default();
+        streamed
+            .on_event(json!({
+                "type": "response.created",
+                "response": {"id": "resp-1", "status": "in_progress"}
+            }))
+            .unwrap();
+        streamed
+            .on_event(json!({
+                "type": "response.output_item.added",
+                "response_id": "resp-1",
+                "output_index": 0,
+                "item": {
+                    "type": "message", "id": "msg-1", "status": "in_progress",
+                    "role": "assistant", "content": []
+                }
+            }))
+            .unwrap();
+        assert_eq!(
+            streamed
+                .on_event(json!({
+                    "type": "response.text.delta",
+                    "response_id": "resp-1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "item_id": "msg-1",
+                    "delta": "Partial"
+                }))
+                .unwrap(),
+            vec![ProviderFact::TextDelta {
+                output: ProviderOutputKey::new(0),
+                phase: None,
+                delta: "Partial".to_owned(),
+            }]
+        );
+        assert_eq!(
+            streamed.finish_preempted(),
+            vec![
+                ProviderFact::TextSealed {
+                    output: ProviderOutputKey::new(0),
+                    phase: None,
+                    text: "Partial".to_owned(),
+                },
+                ProviderFact::ReactionCompleted {
+                    primary_text: Some(ProviderOutputKey::new(0)),
+                },
+            ]
+        );
+        assert!(streamed.is_complete());
     }
 }

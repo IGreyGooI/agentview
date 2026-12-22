@@ -56,7 +56,7 @@ demonstrate interactivity. Error handling is one part of this experience; see
 | Start an independent child on another port with explicit business state and empty model history | `app.fork_to(root, target).await`, or `fork_to_with_commands(root, target, input)` with a new inbox |
 | Branch the current model history into an independent application | `app.fork(root).await`, or `fork_with_commands(root, input)` with a new inbox; requires `ForkableReactionPort` |
 | Wait for required business inputs | `use_preparation` inside the owning Component |
-| Explicitly refresh the current Realtime session after a Signal write | `use_frame_refresh()` in the Component and call its handle from async work |
+| Refresh, steer, or interrupt the current Realtime voice session after a Signal write | `use_frame_refresh()` in the Component (`request`, `request_and_respond`, `interrupt_and_respond`) or `QwenRealtimeVoiceInput` |
 | End normal application work | `use_application_exit`, then owner calls `shutdown()` |
 | Start and control a model turn | `let reaction = app.react(false)?; reaction.interrupt()?; reaction.await` |
 | Receive ordinary provider output | `use_provider_event_handler` |
@@ -1237,6 +1237,46 @@ fixtures are kept under `tests/examples`.
 The Responses target receives each mounted tool's complete definition, including its description
 and input schema. The raw name-only API retains its permissive object schema. Public OpenAI
 integrations use the Responses API; the internal Chat Completions adapter is not a public provider.
+
+## Realtime Voice: Steer, Interrupt, and Text Preemption
+
+For Qwen Realtime Smart Turn v2 voice sessions (`QwenRealtimeVoiceApplication`), keep context
+updates declarative inside Components using `Signal` + `#[developer(ephemeral, repeat)]`, then
+choose the delivery timing through `use_frame_refresh()` (inside a Component) or the matching
+methods on `QwenRealtimeVoiceInput`:
+
+| Intent | Component handle (`use_frame_refresh()`) | Input handle (`QwenRealtimeVoiceInput`) | Behavior |
+| --- | --- | --- | --- |
+| Silent context update | `refresh.request().await` | `input.refresh_context().await` | Delivers updated Component context at the next safe idle boundary without `response.create`. |
+| Steer (follow up after active reply) | `refresh.request_and_respond(correlation, instruction).await` | `input.refresh_context_and_respond*()` / `respond_with_correlation(...)` | Lets any active reply finish, then refreshes context and starts one follow-up reply with a one-time `role: "user"` instruction. |
+| Interrupt & replace active reply | `refresh.interrupt_and_respond(response_id, instruction).await` | `input.replace_context_response(response_id, instruction).await` | Targets `refresh.active_response_id()?`. Probes `response.cancel`, and automatically falls back to direct preemption if Qwen rejects cancel on a voice auto-reply. |
+| Formal user text interrupting voice | — | `input.submit_text(text)` / `submit_text_with_correlation(correlation, text)` | Submits a formal `role: "user"` turn on the same WebSocket, probing `response.cancel` and preempting directly if Qwen rejects cancel on an active voice auto-reply. |
+
+### How Qwen Smart Turn v2 Preemption Works
+
+On Qwen Realtime with `smart_turn_v2`, `response.cancel` succeeds for manual/proactive responses
+(`response.done` with `status: cancelled`), but Qwen rejects `response.cancel` with
+`param: "response.cancel"` (`Conversation has no active response.`) for voice-auto-triggered
+replies while continuing to stream audio.
+
+AgentView handles this automatically behind the existing APIs—no separate preemption API is needed:
+
+1. **Probe then preempt**: Both `interrupt_and_respond` (`replace_context_response`) and
+   `submit_text*` send `response.cancel` first. If Qwen rejects it while the target response is
+   still active and no newer user speech or text has taken the turn, AgentView emits
+   `agentview.context_replacement_preempting` or `agentview.text_response_preempting` and
+   immediately submits the next Frame (`session.update` + context items + `conversation.item.create`
+   + `response.create`) to preempt the old reply.
+2. **Implicit preemption without `response.done`**: When a new `response.create` preempts an active
+   reply on Qwen `smart_turn_v2`, Qwen omits `response.done` for the old response and directly sends
+   `response.created` for the new response. AgentView treats this non-destructively: it closes the
+   superseded response by emitting `QwenRealtimeAudioEvent::ResponseEnded { response_id: old_id, status: Cancelled }`
+   (and `agentview.response_preempted` on raw server events) before emitting `ResponseStarted` for
+   the new response, keeping the WebSocket alive.
+3. **Stale trailing events are observe-only**: Any late audio deltas, transcript chunks, output
+   items, or delayed `response.done` arriving for a recently retired response are logged and
+   published as `agentview.stale_response_event_ignored` and dropped instead of failing the
+   session. Playback consumers should discard buffered PCM for `old_id` upon `ResponseEnded`.
 
 ## Check the Contract
 

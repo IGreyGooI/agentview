@@ -23,6 +23,8 @@ use super::{
     QwenRealtimeTextTurn,
 };
 
+const DEFAULT_CONTEXT_RESPONSE_INSTRUCTION: &str = "这是一次由服务端主动触发的回复。请依据刚更新的上下文完成本次答复；本指令仅对这一次回复有效。若有新的用户请求，优先回应用户。";
+
 type VoiceReceiver = Arc<Mutex<Option<mpsc::Receiver<Input>>>>;
 type ControlReceiver = Arc<Mutex<Option<mpsc::Receiver<VoiceControl>>>>;
 
@@ -387,9 +389,8 @@ impl QwenRealtimeVoiceInput {
     /// and this intent share a single `response.create` when both are ready.
     /// Success means queued; raw media delivery observations report the result.
     pub async fn refresh_context_and_respond(&self) -> Result<(), ReactionPortFault> {
-        self.refresh_context_and_respond_with_instruction(
-            "这是一次由服务端主动触发的回复。请依据刚更新的上下文完成本次答复；本指令仅对这一次回复有效。若有新的用户请求，优先回应用户。"
-        ).await
+        self.refresh_context_and_respond_with_instruction(DEFAULT_CONTEXT_RESPONSE_INSTRUCTION)
+            .await
     }
 
     /// Request one reply with a trusted instruction scoped to that delivery.
@@ -405,18 +406,18 @@ impl QwenRealtimeVoiceInput {
         self.request_context_refresh(Some(instruction.into())).await
     }
 
-    /// Cancel this exact active response, then refresh context and request one reply.
+    /// Cancel or directly preempt this exact active response, then refresh
+    /// context and request one replacement reply.
     ///
     /// Admission is serialized by the session's socket reader. An ended target,
-    /// another pending cancellation, or a user turn rejects only this optional
-    /// command through delivery observations. Success means queued. Generation
-    /// waits for that response's cancelled terminal and the new Frame and cue
-    /// ACKs. A rejected cancellation or intervening user input discards this reply
-    /// intent. Enqueueing does not wait for the socket reader or response terminal.
-    ///
-    /// Qwen's cancellation event has no response-ID selector. Ready server events
-    /// are consumed before matching the target, but a later server-side response
-    /// transition can still race the cancellation in transit.
+    /// another pending cancellation/preemption, or an intervening user turn
+    /// rejects only this optional command through delivery observations. Success
+    /// means queued. Manual/proactive responses cancel cleanly via
+    /// `response.cancel` and `response.done(cancelled)`; on `smart_turn_v2`
+    /// automatic voice replies where Qwen rejects `response.cancel`, this
+    /// falls back immediately to direct `Frame` refresh + `conversation.item.create`
+    /// + `response.create` preemption while the target response still owns the
+    /// floor without intervening user speech or formal text.
     pub async fn replace_context_response(
         &self,
         response_id: String,
@@ -431,6 +432,15 @@ impl QwenRealtimeVoiceInput {
         response_id: String,
         instruction: String,
     ) -> Result<Input, ReactionPortFault> {
+        // Why check: Callers capture a response ID asynchronously before
+        // admission. Reject an empty ID locally alongside empty/oversized
+        // instructions so malformed controls never occupy the bounded queue.
+        if response_id.trim().is_empty() {
+            return Err(ReactionPortFault::retryable(
+                ReactionPortFaultCode::Rejected,
+                ReactionPortFaultReason::RequestPreparation,
+            ));
+        }
         let permit = self.text_permit(&instruction)?;
         Ok(Input::ReplaceContextResponse(ReplaceContextResponse {
             response_id,

@@ -1170,7 +1170,7 @@ async fn rejected_context_replacement_keeps_a_new_formal_text_cancellation_pendi
         }
         text_queued.send(()).unwrap();
         let skipped = next_context_replacement_event(&mut raw).await;
-        assert_eq!(skipped["reason"], "cancel_rejected");
+        assert_eq!(skipped["reason"], "user_turn");
         let reply = submission.await.unwrap().completed().await.unwrap();
         assert_eq!(reply.response_id, "replacement-user");
         assert_eq!(reply.status, QwenRealtimeResponseStatus::Completed);
@@ -4489,3 +4489,453 @@ async fn expired_notice_acks_do_not_replace_frame_item_acks_or_interrupt_user_re
     assert_ne!(texts[0].1, texts[1].1);
 }
 
+#[tokio::test]
+async fn smart_turn_cancel_rejected_replacement_preempts_without_done_ignores_late_deltas_and_continues_voice(
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/api-ws/v1/realtime", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut socket = accept_session(&listener).await;
+        let initial = receive(&mut socket).await;
+        acknowledge_update(&mut socket, &initial).await;
+        receive_repeated_instruction(&mut socket).await;
+
+        // Round 1: Smart Turn v2 voice auto-reply `resp-auto-1` starts.
+        send_input(&mut socket, "auto-voice-1").await;
+        for event in [
+            json!({"type":"response.created", "response":{
+                "id":"resp-auto-1", "status":"in_progress", "output":[],
+            }}),
+            json!({"type":"response.output_item.added", "response_id":"resp-auto-1", "output_index":0,
+                "item":{"id":"item-auto-1", "type":"message", "status":"in_progress", "role":"assistant", "content":[]}}),
+            json!({"type":"response.audio.delta", "response_id":"resp-auto-1", "item_id":"item-auto-1",
+                "output_index":0, "content_index":0, "delta":STANDARD.encode([9, 0])}),
+        ] {
+            send(&mut socket, event).await;
+        }
+
+        // Client probes `response.cancel`, which real Qwen Smart Turn v2 rejects
+        // on voice-auto-triggered replies while continuing to stream `resp-auto-1`.
+        let cancel = receive(&mut socket).await;
+        assert_eq!(cancel["type"], "response.cancel");
+        assert!(cancel["event_id"].is_string());
+        send(
+            &mut socket,
+            json!({"type":"error", "error":{
+                "type":"invalid_request_error", "code":"invalid_value",
+                "param":"response.cancel", "event_id":cancel["event_id"],
+                "message":"Conversation has no active response.",
+            }}),
+        )
+        .await;
+        // Trailing old delta arrives while preemption Frame setup is in transit.
+        send(
+            &mut socket,
+            json!({"type":"response.audio.delta", "response_id":"resp-auto-1", "item_id":"item-auto-1",
+                "output_index":0, "content_index":0, "delta":STANDARD.encode([9, 1])}),
+        )
+        .await;
+
+        // Client immediately enters direct preemption: Frame refresh + cue + response.create.
+        let refresh = receive_context_update(&mut socket).await;
+        acknowledge_update(&mut socket, &refresh).await;
+        let updated_instruction = receive_repeated_instruction(&mut socket).await;
+        assert!(
+            updated_instruction
+                .to_string()
+                .contains("Current task generation: 1"),
+            "preempting Frame must carry updated Component Signal: {updated_instruction}"
+        );
+        let cue = receive(&mut socket).await;
+        assert_eq!(cue["type"], "conversation.item.create");
+        assert_eq!(cue["item"]["role"], "user");
+        assert_eq!(
+            cue["item"]["content"][0]["text"],
+            "结合刚刚检索到的记忆直接抢占重答。"
+        );
+        let mut cue_item = cue["item"].clone();
+        cue_item["id"] = json!("preempt-cue-1");
+        send(
+            &mut socket,
+            json!({"type":"conversation.item.created", "item":cue_item}),
+        )
+        .await;
+        assert_eq!(receive(&mut socket).await["type"], "response.create");
+
+        // Real Qwen protocol fact: preempting `resp-auto-1` does NOT emit
+        // `resp-auto-1`'s `response.done`; it directly emits `resp-preempt-2`'s `response.created`.
+        send(
+            &mut socket,
+            json!({"type":"response.created", "response":{
+                "id":"resp-preempt-2", "status":"in_progress", "output":[],
+            }}),
+        )
+        .await;
+        // Late residual events from preempted `resp-auto-1` must be observed and ignored.
+        for residual in [
+            json!({"type":"response.audio.delta", "response_id":"resp-auto-1", "item_id":"item-auto-1",
+                "output_index":0, "content_index":0, "delta":STANDARD.encode([99, 99])}),
+            json!({"type":"response.audio_transcript.done", "response_id":"resp-auto-1", "item_id":"item-auto-1",
+                "output_index":0, "content_index":0, "transcript":"泄漏的旧回答"}),
+            json!({"type":"response.output_item.done", "response_id":"resp-auto-1", "output_index":0,
+                "item":{"id":"item-auto-1", "type":"message", "status":"completed", "role":"assistant",
+                    "content":[{"type":"audio", "transcript":"泄漏的旧回答"}]}}),
+            json!({"type":"response.done", "response":{
+                "id":"resp-auto-1", "status":"completed", "output":[],
+            }}),
+        ] {
+            send(&mut socket, residual).await;
+        }
+
+        let answer_item = json!({
+            "id":"item-preempt-2", "object":"realtime.item", "type":"message",
+            "status":"completed", "role":"assistant",
+            "content":[{"type":"audio", "transcript":"老虎在杭州西湖动物园。"}],
+        });
+        for event in [
+            json!({"type":"response.output_item.added", "response_id":"resp-preempt-2", "output_index":0,
+                "item":{"id":"item-preempt-2", "object":"realtime.item", "type":"message",
+                    "status":"in_progress", "role":"assistant", "content":[]}}),
+            json!({"type":"response.content_part.added", "response_id":"resp-preempt-2",
+                "item_id":"item-preempt-2", "output_index":0, "content_index":0,
+                "part":{"type":"audio", "text":""}}),
+            json!({"type":"response.audio_transcript.delta", "response_id":"resp-preempt-2",
+                "item_id":"item-preempt-2", "output_index":0, "content_index":0,
+                "delta":"老虎在杭州西湖动物园。"}),
+            json!({"type":"response.audio.delta", "response_id":"resp-preempt-2",
+                "item_id":"item-preempt-2", "output_index":0, "content_index":0,
+                "delta":STANDARD.encode([2, 0, 3, 0])}),
+            json!({"type":"response.audio_transcript.done", "response_id":"resp-preempt-2",
+                "item_id":"item-preempt-2", "output_index":0, "content_index":0,
+                "transcript":"老虎在杭州西湖动物园。"}),
+            json!({"type":"response.audio.done", "response_id":"resp-preempt-2",
+                "item_id":"item-preempt-2", "output_index":0, "content_index":0}),
+            json!({"type":"response.content_part.done", "response_id":"resp-preempt-2",
+                "item_id":"item-preempt-2", "output_index":0, "content_index":0,
+                "part":{"type":"audio", "text":"老虎在杭州西湖动物园。"}}),
+            json!({"type":"response.output_item.done", "response_id":"resp-preempt-2",
+                "output_index":0, "item":answer_item}),
+            json!({"type":"response.done", "response":{
+                "id":"resp-preempt-2", "object":"realtime.response", "status":"completed",
+                "modalities":["text", "audio"], "output":[answer_item],
+            }}),
+        ] {
+            send(&mut socket, event).await;
+        }
+        let post_preempt = receive_context_update(&mut socket).await;
+        acknowledge_update(&mut socket, &post_preempt).await;
+        receive_repeated_instruction(&mut socket).await;
+
+        // Round 2: Subsequent ordinary voice turn on the exact same connection.
+        assert_eq!(receive_audio(&mut socket).await, [51, 0, 52, 0]);
+        send_input(&mut socket, "follow-up-voice").await;
+        send_audio_reply(
+            &mut socket,
+            "resp-followup-voice",
+            "item-followup-voice",
+            "后续语音一切正常。",
+            &[5, 0],
+            None,
+        )
+        .await;
+        await_session_close(&mut socket).await;
+    });
+
+    let probe = RefreshProbe::default();
+    let root_probe = probe.clone();
+    let (mut application, input, mut events) = QwenRealtimeVoiceApplication::mount(
+        move || refreshable_assistant(root_probe.clone()),
+        text_voice_provider(&endpoint),
+    )
+    .unwrap();
+    let mut raw = events.subscribe_server_events();
+    let operation = async {
+        loop {
+            if matches!(
+                events.next_event().await.unwrap(),
+                QwenRealtimeAudioEvent::ResponseStarted { response_id } if response_id == "resp-auto-1"
+            ) {
+                break;
+            }
+        }
+        probe
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .set(1)
+            .unwrap();
+        input
+            .replace_context_response(
+                "resp-auto-1".into(),
+                "结合刚刚检索到的记忆直接抢占重答。".into(),
+            )
+            .await
+            .unwrap();
+
+        let mut saw_ended_old = false;
+        let mut saw_started_new = false;
+        let mut new_pcm = Vec::new();
+        loop {
+            match events.next_event().await.unwrap() {
+                QwenRealtimeAudioEvent::ResponseEnded {
+                    response_id,
+                    status,
+                    ..
+                } if response_id == "resp-auto-1" => {
+                    assert_eq!(status, QwenRealtimeResponseStatus::Cancelled);
+                    assert!(
+                        !saw_started_new,
+                        "ResponseEnded(resp-auto-1, Cancelled) must precede ResponseStarted(resp-preempt-2)"
+                    );
+                    saw_ended_old = true;
+                }
+                QwenRealtimeAudioEvent::ResponseStarted { response_id }
+                    if response_id == "resp-preempt-2" =>
+                {
+                    assert!(saw_ended_old);
+                    saw_started_new = true;
+                }
+                QwenRealtimeAudioEvent::AudioDelta {
+                    response_id, pcm16, ..
+                } => {
+                    if saw_ended_old {
+                        assert_ne!(
+                            response_id, "resp-auto-1",
+                            "late residual audio deltas for preempted resp-auto-1 must never leak after ResponseEnded"
+                        );
+                    }
+                    if response_id == "resp-preempt-2" {
+                        new_pcm.extend(pcm16);
+                    }
+                }
+                QwenRealtimeAudioEvent::ResponseEnded {
+                    response_id,
+                    status,
+                    ..
+                } if response_id == "resp-preempt-2" => {
+                    assert_eq!(status, QwenRealtimeResponseStatus::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(new_pcm, [2, 0, 3, 0]);
+
+        // Round 2: normal follow-up voice turn on the same connection.
+        input.append_pcm16(&[51, 0, 52, 0]).await.unwrap();
+        loop {
+            if matches!(
+                events.next_event().await.unwrap(),
+                QwenRealtimeAudioEvent::ResponseEnded { response_id, status, .. }
+                    if response_id == "resp-followup-voice"
+                        && status == QwenRealtimeResponseStatus::Completed
+            ) {
+                break;
+            }
+        }
+
+        // Verify structured local preemption & stale-ignore observations.
+        let mut saw_preempt_obs = false;
+        let mut saw_stale_obs = false;
+        while let Ok(Ok(ev)) =
+            tokio::time::timeout(Duration::from_millis(20), raw.next_event()).await
+        {
+            if ev["type"] == "agentview.response_preempted"
+                && ev["preempted_response_id"] == "resp-auto-1"
+                && ev["response_id"] == "resp-preempt-2"
+            {
+                saw_preempt_obs = true;
+            }
+            if ev["type"] == "agentview.stale_response_event_ignored"
+                && ev["response_id"] == "resp-auto-1"
+            {
+                saw_stale_obs = true;
+            }
+        }
+        assert!(saw_preempt_obs);
+        assert!(saw_stale_obs);
+        input.finish().await.unwrap();
+    };
+    let (outcome, ()) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(application.run(), operation)
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), ReactionOutcome::Completed);
+    application.shutdown().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn smart_turn_cancel_rejected_submit_text_preempts_voice_auto_reply_and_returns_new_response()
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/api-ws/v1/realtime", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut socket = accept_session(&listener).await;
+        let initial = receive(&mut socket).await;
+        acknowledge_update(&mut socket, &initial).await;
+
+        // Voice auto-reply `voice-auto-old` begins streaming.
+        send_input(&mut socket, "voice-auto-input").await;
+        send(
+            &mut socket,
+            json!({"type":"response.created", "response":{
+                "id":"voice-auto-old", "status":"in_progress", "output":[],
+            }}),
+        )
+        .await;
+
+        // `submit_text` probes `response.cancel`, which Qwen rejects on Smart Turn v2 voice reply.
+        assert_eq!(
+            receive(&mut socket).await,
+            json!({"type":"response.cancel"})
+        );
+        send(
+            &mut socket,
+            json!({"type":"error", "error":{
+                "type":"invalid_request_error", "code":"invalid_value",
+                "param":"response.cancel",
+                "message":"Conversation has no active response.",
+            }}),
+        )
+        .await;
+
+        // Client immediately preempts with user text `item.create` + `response.create`.
+        let user = receive_user_text(&mut socket).await;
+        assert_eq!(user["item"]["content"][0]["text"], "用文字直接抢占旧语音");
+        acknowledge_item(&mut socket, &user).await;
+        assert_eq!(receive(&mut socket).await["type"], "response.create");
+
+        // Server omits `voice-auto-old` `response.done` and directly emits `text-preempt-new`.
+        send(
+            &mut socket,
+            json!({"type":"response.created", "response":{
+                "id":"text-preempt-new", "status":"in_progress", "output":[],
+            }}),
+        )
+        .await;
+        send(
+            &mut socket,
+            json!({"type":"response.audio.delta", "response_id":"voice-auto-old",
+                "item_id":"old-item", "output_index":0, "content_index":0,
+                "delta":STANDARD.encode([88, 88])}),
+        )
+        .await;
+        let item = json!({
+            "id":"text-preempt-item", "object":"realtime.item", "type":"message",
+            "status":"completed", "role":"assistant",
+            "content":[{"type":"audio", "transcript":"已抢占并回答文字。"}],
+        });
+        for event in [
+            json!({"type":"response.output_item.added", "response_id":"text-preempt-new", "output_index":0,
+                "item":{"id":"text-preempt-item", "object":"realtime.item", "type":"message",
+                    "status":"in_progress", "role":"assistant", "content":[]}}),
+            json!({"type":"response.audio_transcript.done", "response_id":"text-preempt-new",
+                "item_id":"text-preempt-item", "output_index":0, "content_index":0,
+                "transcript":"已抢占并回答文字。"}),
+            json!({"type":"response.output_item.done", "response_id":"text-preempt-new",
+                "output_index":0, "item":item}),
+            json!({"type":"response.done", "response":{
+                "id":"text-preempt-new", "object":"realtime.response", "status":"completed",
+                "modalities":["text", "audio"], "output":[item],
+            }}),
+        ] {
+            send(&mut socket, event).await;
+        }
+        let post_text = receive_context_update(&mut socket).await;
+        acknowledge_update(&mut socket, &post_text).await;
+
+        assert_eq!(receive_audio(&mut socket).await, [61, 0, 62, 0]);
+        send_input(&mut socket, "voice-after-text-preempt").await;
+        send_audio_reply(
+            &mut socket,
+            "voice-after-preempt-reply",
+            "voice-after-preempt-item",
+            "同一连接后续语音正常。",
+            &[6, 0],
+            None,
+        )
+        .await;
+        await_session_close(&mut socket).await;
+    });
+
+    let (mut application, input, mut events) =
+        QwenRealtimeVoiceApplication::mount(|| view! {}, text_voice_provider(&endpoint)).unwrap();
+    let mut raw = events.subscribe_server_events();
+    let operation = async {
+        loop {
+            if matches!(
+                events.next_event().await.unwrap(),
+                QwenRealtimeAudioEvent::ResponseStarted { response_id } if response_id == "voice-auto-old"
+            ) {
+                break;
+            }
+        }
+        let turn = input
+            .submit_text_with_correlation("wechat-preempt", "用文字直接抢占旧语音")
+            .await
+            .unwrap();
+        assert_eq!(turn.response_id, "text-preempt-new");
+        let reply = turn.completed().await.unwrap();
+        assert_eq!(reply.response_id, "text-preempt-new");
+        assert_eq!(reply.status, QwenRealtimeResponseStatus::Completed);
+        assert_eq!(reply.text, "已抢占并回答文字。");
+        assert_eq!(
+            input.text_correlation_for_response("text-preempt-new"),
+            Some("wechat-preempt".into())
+        );
+
+        let mut saw_cancelled_old = false;
+        while let Ok(Ok(ev)) =
+            tokio::time::timeout(Duration::from_millis(20), events.next_event()).await
+        {
+            if matches!(
+                ev,
+                QwenRealtimeAudioEvent::ResponseEnded {
+                    ref response_id,
+                    status: QwenRealtimeResponseStatus::Cancelled,
+                    ..
+                } if response_id == "voice-auto-old"
+            ) {
+                saw_cancelled_old = true;
+            }
+        }
+        assert!(saw_cancelled_old);
+
+        let mut saw_text_preempting = false;
+        while let Ok(Ok(ev)) =
+            tokio::time::timeout(Duration::from_millis(20), raw.next_event()).await
+        {
+            if ev["type"] == "agentview.text_response_preempting"
+                && ev["response_id"] == "voice-auto-old"
+            {
+                saw_text_preempting = true;
+            }
+        }
+        assert!(saw_text_preempting);
+
+        input.append_pcm16(&[61, 0, 62, 0]).await.unwrap();
+        loop {
+            if matches!(
+                events.next_event().await.unwrap(),
+                QwenRealtimeAudioEvent::ResponseEnded { response_id, status, .. }
+                    if response_id == "voice-after-preempt-reply"
+                        && status == QwenRealtimeResponseStatus::Completed
+            ) {
+                break;
+            }
+        }
+        input.finish().await.unwrap();
+    };
+    let (outcome, ()) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(application.run(), operation)
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), ReactionOutcome::Completed);
+    application.shutdown().await.unwrap();
+    server.await.unwrap();
+}

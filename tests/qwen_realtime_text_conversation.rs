@@ -425,3 +425,111 @@ async fn cleanup_refusal_or_unconfirmed_delete_keeps_answer_and_replays_on_next_
         peer.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn retained_text_conversation_tolerates_implicit_preemption_without_response_done() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/api-ws/v1/realtime", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let mut socket = accept(&listener, "preempted-text-session").await;
+        let (_, _, temporary0) = frame(&mut socket, "preempted-text-session", 0).await;
+        for event in [
+            json!({"type":"response.created","response":{"id":"resp-1","status":"in_progress","output":[]}}),
+            json!({"type":"response.output_item.added","response_id":"resp-1","output_index":0,"item":{
+                "id":"msg-1","type":"message","status":"in_progress","role":"assistant","content":[]
+            }}),
+            json!({"type":"response.text.delta","response_id":"resp-1","item_id":"msg-1","output_index":0,"content_index":0,"delta":"部分旧回答"}),
+            // Server preempts resp-1 directly with resp-2 without emitting resp-1 response.done.
+            json!({"type":"response.created","response":{"id":"resp-2","status":"in_progress","output":[]}}),
+            // Late residual events from retired resp-1 arrive after resp-2 started.
+            json!({"type":"response.text.delta","response_id":"resp-1","item_id":"msg-1","output_index":0,"content_index":0,"delta":"残余旧分片"}),
+            json!({"type":"response.done","response":{"id":"resp-1","status":"completed","output":[]}}),
+        ] {
+            send(&mut socket, event).await;
+        }
+        delete_temporary(&mut socket, &temporary0).await;
+
+        let update1 = receive(&mut socket).await;
+        assert_eq!(update1["type"], "session.update");
+        send(
+            &mut socket,
+            json!({"type":"session.updated","session":{
+                "id":"preempted-text-session","model":MODEL,"modalities":["text"],"turn_detection":null,
+            }}),
+        )
+        .await;
+        let mut temporary1 = Vec::new();
+        loop {
+            let cmd = receive(&mut socket).await;
+            assert_eq!(
+                cmd["type"], "conversation.item.create",
+                "buffered resp-2 must not emit a duplicate response.create: {cmd}"
+            );
+            let mut item = cmd["item"].clone();
+            let id = format!("input-1-{}", temporary1.len());
+            item["id"] = json!(id);
+            let is_system = item["role"] == "system";
+            if is_system {
+                temporary1.push(id);
+            }
+            send(
+                &mut socket,
+                json!({"type":"conversation.item.created","item":item}),
+            )
+            .await;
+            if is_system {
+                break;
+            }
+        }
+        send(
+            &mut socket,
+            json!({"type":"response.done","response":{
+                "id":"resp-2","status":"completed","output":[{
+                    "id":"answer-resp-2","type":"message","status":"completed",
+                    "role":"assistant","content":[{"type":"text","text":"抢占后的新回答"}]
+                }],
+            }}),
+        )
+        .await;
+        delete_temporary(&mut socket, &temporary1).await;
+        assert!(matches!(
+            socket.next().await.unwrap().unwrap(),
+            Message::Close(_)
+        ));
+        let _ = socket.close(None).await;
+    });
+
+    let provider = provider(&endpoint).with_retained_text_conversation();
+    let session_id = provider.subscribe_session_id();
+    let state = InputState::default();
+    let root = state.clone();
+    let mut app = Application::mount(
+        move || text_tree(root.clone(), Arc::new(Mutex::new(0))),
+        provider,
+    )
+    .unwrap();
+    assert!(app.prepare().await.unwrap().is_continue());
+    for round in 0..2 {
+        state
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .set(round)
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(DEADLINE, app.react(false).unwrap())
+                .await
+                .unwrap()
+                .unwrap(),
+            ReactionOutcome::Completed
+        );
+        assert_eq!(
+            session_id.borrow().as_deref(),
+            Some("preempted-text-session")
+        );
+    }
+    app.shutdown().await.unwrap();
+    peer.await.unwrap();
+}

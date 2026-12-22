@@ -47,7 +47,7 @@ use diagnostics::Diagnostics;
 use error::Error;
 use media::Media;
 pub use media::{QwenRealtimeMediaEvents, QwenRealtimeMediaInput, QwenRealtimeServerEvents};
-use output::Decoder;
+use output::{Decoder, ResponseCreatedAction};
 pub use text::{QwenRealtimeTextReply, QwenRealtimeTextTurn};
 pub use voice_application::{QwenRealtimeVoiceApplication, QwenRealtimeVoiceInput};
 pub use voiceprint::QwenRealtimeVoiceprintAudioUrl;
@@ -60,6 +60,7 @@ const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TEXT_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 static NEXT_CONTEXT_RESPONSE: AtomicU64 = AtomicU64::new(1);
 const MAX_PENDING_CONTEXT_CUES: usize = 16;
+const MAX_RETIRED_RESPONSES: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Mode {
@@ -324,12 +325,51 @@ struct Session {
     media: Option<Media>,
     frame: Option<FrameRevision>,
     pending_events: VecDeque<(Value, Option<FrameRevision>)>,
+    retired_responses: VecDeque<String>,
     context_setup: bool,
     pending_context_cues: Vec<String>,
     retain_text_conversation: bool,
 }
 
 impl Session {
+    fn retire_response(&mut self, response_id: String) {
+        if response_id.is_empty() {
+            return;
+        }
+        self.pending_events
+            .retain(|(event, _)| Self::event_response_id(event) != Some(response_id.as_str()));
+        self.retired_responses
+            .retain(|existing| existing != &response_id);
+        if self.retired_responses.len() == MAX_RETIRED_RESPONSES {
+            self.retired_responses.pop_front();
+        }
+        self.retired_responses.push_back(response_id);
+    }
+
+    fn event_response_id(event: &Value) -> Option<&str> {
+        event
+            .get("response_id")
+            .and_then(Value::as_str)
+            .or_else(|| event["response"]["id"].as_str())
+            .filter(|id| !id.is_empty())
+    }
+
+    fn is_retired_response_event(&self, event: &Value) -> bool {
+        event["type"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("response."))
+            && Self::event_response_id(event)
+                .is_some_and(|id| self.retired_responses.iter().any(|retired| retired == id))
+    }
+
+    fn has_buffered_response(&self) -> bool {
+        self.pending_events.iter().any(|(event, _)| {
+            event["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("response."))
+        })
+    }
+
     fn retain_context_cue(&mut self, item_id: String) {
         // The same optional cue may reach a normal response boundary after an
         // earlier delete was refused. Keep ownership until its matching ACK;
@@ -357,17 +397,39 @@ impl Session {
     }
 
     fn user_turn_owns_context_response(&self) -> bool {
-        self.pending_events.iter().any(|(event, _)| {
-            event["type"]
-                .as_str()
-                .is_some_and(|kind| kind.starts_with("response."))
-        }) || self
-            .media
-            .as_ref()
-            .is_some_and(|media| !media.context_response_available())
+        self.has_buffered_response()
+            || self
+                .media
+                .as_ref()
+                .is_some_and(|media| !media.context_response_available())
     }
 
     fn buffer_response_event(&mut self, event: Value) {
+        // Why check: `retired_responses` records responses whose reaction has
+        // already ended or been preempted. Trailing deltas or a delayed
+        // `response.done` for a preempted response can arrive while the next
+        // Frame awaits `session.updated` or `conversation.item.*` ACKs.
+        // Buffering those retired events into `pending_events` would trick
+        // `user_turn_owns_context_response()` into dropping our preempting
+        // `response.create` and feed stale chunks into the next `Decoder`.
+        // Observe-only and ignore retired events while keeping the socket live.
+        if self.is_retired_response_event(&event) {
+            if self.media.is_none() {
+                tracing::warn!(
+                    event = "qwen_stale_response_event_ignored",
+                    provider_session_id = %self.id,
+                    stale_response_id = Self::event_response_id(&event),
+                    event_type = event["type"].as_str(),
+                    "ignoring residual event for retired response during context ACK"
+                );
+            }
+            return;
+        }
+        if event["type"] == "response.created" {
+            if let Some(id) = Self::event_response_id(&event) {
+                self.retired_responses.retain(|retired| retired != id);
+            }
+        }
         let frame = (event["type"] == "response.created")
             .then_some(self.frame)
             .flatten();
@@ -598,6 +660,7 @@ impl ReactionPort for QwenRealtimeProvider {
                     media: None,
                     frame: None,
                     pending_events: VecDeque::new(),
+                    retired_responses: VecDeque::new(),
                     context_setup: false,
                     pending_context_cues: Vec::new(),
                     retain_text_conversation: self.mode == Mode::Text
@@ -832,6 +895,9 @@ async fn start_response(
         Some(updated) => updated,
         None => {
             session.context_setup = false;
+            if let Some(media) = &mut session.media {
+                media.clear_preempting_response();
+            }
             for request in context_instruction
                 .take()
                 .into_iter()
@@ -887,6 +953,9 @@ async fn start_response(
             );
             let rejected_frame = session.frame;
             session.context_setup = false;
+            if let Some(media) = &mut session.media {
+                media.clear_preempting_response();
+            }
             for request in context_instruction
                 .take()
                 .into_iter()
@@ -922,8 +991,9 @@ async fn start_response(
             rejected_items += 1;
         }
     }
+    let has_buffered_response = session.has_buffered_response();
     if let Some(media) = session.media.as_mut().filter(|_| mode == Mode::ManualAudio) {
-        if !tool_feedback {
+        if !tool_feedback && !has_buffered_response {
             if !media.wait_for_turn(&mut session.socket).await? {
                 return Ok(StartedResponse {
                     session,
@@ -985,7 +1055,8 @@ async fn start_response(
             }
         }
     }
-    let ordinary_generation = mode != Mode::SmartTurnV2 || request_tool_response;
+    let ordinary_generation =
+        (mode != Mode::SmartTurnV2 && !session.has_buffered_response()) || request_tool_response;
     if tool_feedback && !request_tool_response {
         // The application explicitly marked every correlated native call in
         // this batch as a context-only action. Its actual receipts have now
@@ -1155,6 +1226,11 @@ async fn start_response(
         };
         transport::observed::send(&mut session.socket, event).await?;
     }
+    if !response_requested {
+        if let Some(media) = &mut session.media {
+            media.clear_preempting_response();
+        }
+    }
     if context_response {
         session.observe_context_response(
             revision,
@@ -1302,14 +1378,16 @@ async fn next_ack(
                 return Ok(Some(event));
             }
             Some(kind)
-                if (optional || session.context_setup)
-                    && session.media.is_some()
+                if (optional
+                    || session.context_setup
+                    || session.frame.is_some()
+                    || !session.pending_events.is_empty())
                     && kind.starts_with("response.") =>
             {
-                // Audio forwarded on the previous Frame can start generation
-                // while an update or item ACK is in flight. Preserve all model
-                // events and the last acknowledged Frame for response.created;
-                // the fact stream replays them once, with their original bindings.
+                // Audio forwarded on the previous Frame or an implicitly
+                // preempting response can emit model events while an update or
+                // item create/delete ACK is in flight. Buffer active response
+                // events so the next InFlight replays them in exact order.
                 session.buffer_response_event(event);
             }
             Some("rate_limits.updated") => {}
@@ -1457,6 +1535,36 @@ impl InFlight<'_> {
                 .as_mut()
                 .expect("live session")
                 .observe_context_delete(&event);
+            if event["type"] == "agentview.stale_response_event_ignored" {
+                continue;
+            }
+            if event["type"] == "agentview.preempt_response" {
+                let session = self.session.as_mut().expect("live session");
+                if let Some(id) = event["response_id"].as_str() {
+                    session.retire_response(id.to_owned());
+                }
+                if let Some(active_id) = self.decoder.response_id().map(str::to_owned) {
+                    session.retire_response(active_id);
+                }
+                if self.decoder.has_started() || self.expect_immediate_response {
+                    self.facts.extend(self.decoder.finish_preempted());
+                    self.finish_post_response_cleanup().await?;
+                    continue;
+                }
+                self.cleanup_context(true).await?;
+                if !self
+                    .session
+                    .as_ref()
+                    .expect("live session")
+                    .pending_events
+                    .is_empty()
+                {
+                    continue;
+                }
+                self.ended_without_response = true;
+                self.context_boundary = true;
+                return Ok(Some(ProviderFact::ContextRefreshRequested));
+            }
             if event["type"] == "agentview.text_response_rejected" {
                 self.expect_immediate_response = false;
                 continue;
@@ -1503,6 +1611,72 @@ impl InFlight<'_> {
             if event["type"].as_str().is_some_and(media_event) {
                 continue;
             }
+            // Why check: A preempted or completed response's residual events
+            // may arrive after `Session` already moved on to the next reaction.
+            // Passing them into `Decoder` or `ResponseFrame` would trigger
+            // `response_id_mismatch` or misattribute callbacks. Observe-only
+            // and ignore retired response events without dropping continuity.
+            if self
+                .session
+                .as_ref()
+                .expect("live session")
+                .is_retired_response_event(&event)
+            {
+                if let Some(session) = self.session.as_ref().filter(|s| s.media.is_none()) {
+                    tracing::warn!(
+                        event = "qwen_stale_response_event_ignored",
+                        provider_session_id = %session.id,
+                        stale_response_id = Session::event_response_id(&event),
+                        event_type = event["type"].as_str(),
+                        "ignoring residual event for retired response"
+                    );
+                }
+                continue;
+            }
+            if event["type"] == "response.created" {
+                match self.decoder.classify_response_created(&event)? {
+                    ResponseCreatedAction::Duplicate(duplicate_id) => {
+                        if let Some(session) = self.session.as_ref().filter(|s| s.media.is_none()) {
+                            tracing::warn!(
+                                event = "qwen_stale_response_event_ignored",
+                                provider_session_id = %session.id,
+                                stale_response_id = duplicate_id,
+                                event_type = "response.created",
+                                "ignoring duplicate response.created for active response"
+                            );
+                        }
+                        continue;
+                    }
+                    ResponseCreatedAction::Preempt { preempted, next } => {
+                        let next = next.to_owned();
+                        let session = self.session.as_mut().expect("live session");
+                        if session.media.is_none() {
+                            tracing::warn!(
+                                event = "qwen_response_preempted",
+                                provider_session_id = %session.id,
+                                preempted_response_id = %preempted,
+                                response_id = %next,
+                                "new response.created preempted open reaction without response.done"
+                            );
+                        }
+                        session.retire_response(preempted);
+                        session.retired_responses.retain(|id| id != &next);
+                        let next_frame = response_frame.or(session.frame).or(Some(self.revision));
+                        session.pending_events.push_front((event, next_frame));
+                        self.facts.extend(self.decoder.finish_preempted());
+                        self.finish_post_response_cleanup().await?;
+                        continue;
+                    }
+                    ResponseCreatedAction::Start(started_id) => {
+                        let started_id = started_id.to_owned();
+                        self.session
+                            .as_mut()
+                            .expect("live session")
+                            .retired_responses
+                            .retain(|id| id != &started_id);
+                    }
+                }
+            }
             if event["type"] == "response.created"
                 && self.provider.mode == Mode::SmartTurnV2
                 && !self.announced_frame
@@ -1536,30 +1710,44 @@ impl InFlight<'_> {
                 diagnostics.admitted(&event);
             }
             if self.decoder.is_complete() {
-                let cleanup = self.cleanup_context(false).await;
-                if let Err(fault) = cleanup {
-                    // The provider owns these temporary item ACKs. An absent
-                    // delete ACK would leak this request's instructions into
-                    // later input. Keep this already generated answer, and
-                    // retire only continuity so the next normal Frame replays.
-                    if self
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| s.retain_text_conversation)
-                    {
-                        self.discard_session = true;
-                        if let Some(session) = &self.session {
-                            session.socket.diagnostics().report(&fault);
-                        }
-                        tracing::warn!(event = "qwen_text_context_cleanup_unconfirmed",
-                            provider_session_id = self.session.as_ref().map(|s| s.id.as_str()),
-                            code = ?fault.fault().code(), reason = ?fault.fault().reason());
-                    } else {
-                        return Err(fault);
-                    }
+                if let Some(done_id) = self.decoder.response_id().map(str::to_owned) {
+                    self.session
+                        .as_mut()
+                        .expect("live session")
+                        .retire_response(done_id);
                 }
+                self.finish_post_response_cleanup().await?;
             }
         }
+    }
+
+    async fn finish_post_response_cleanup(&mut self) -> Result<(), Error> {
+        let cleanup = self.cleanup_context(false).await;
+        if let Err(fault) = cleanup {
+            // The provider owns these temporary item ACKs. An absent
+            // delete ACK would leak this request's instructions into
+            // later input. Keep this already generated answer, and
+            // retire only continuity so the next normal Frame replays.
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.retain_text_conversation)
+            {
+                self.discard_session = true;
+                if let Some(session) = &self.session {
+                    session.socket.diagnostics().report(&fault);
+                }
+                tracing::warn!(
+                    event = "qwen_text_context_cleanup_unconfirmed",
+                    provider_session_id = self.session.as_ref().map(|s| s.id.as_str()),
+                    code = ?fault.fault().code(),
+                    reason = ?fault.fault().reason()
+                );
+            } else {
+                return Err(fault);
+            }
+        }
+        Ok(())
     }
 
     fn has_continuing_tool_calls(&self) -> bool {
@@ -1576,11 +1764,11 @@ impl InFlight<'_> {
             self.provider.mode != Mode::SmartTurnV2
                 || !self.provider.context_only_tools.contains(name)
         };
-        self.output.iter().any(|item| {
-            matches!(item, CanonicalInputItem::ToolCall { name, .. } if continuing(name))
-        }) || self.facts.iter().any(|fact| {
-            matches!(fact, ProviderFact::ToolCall { call, .. } if continuing(call.name()))
-        })
+        self.output.iter().any(
+            |item| matches!(item, CanonicalInputItem::ToolCall { name, .. } if continuing(name)),
+        ) || self.facts.iter().any(
+            |fact| matches!(fact, ProviderFact::ToolCall { call, .. } if continuing(call.name())),
+        )
     }
 
     async fn cleanup_context(&mut self, optional: bool) -> Result<(), Error> {

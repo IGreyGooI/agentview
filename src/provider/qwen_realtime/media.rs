@@ -17,7 +17,7 @@ use crate::component::execution::{
 };
 
 use super::{
-    audio::{AudioDecoder, QwenRealtimeAudioEvent, QwenRealtimeResponseStatus},
+    audio::{AudioDecodeOutcome, AudioDecoder, QwenRealtimeAudioEvent, QwenRealtimeResponseStatus},
     error::Error,
     text::{
         ActiveTextTurn, ContextReplacementOrigin, TextCorrelations, TextRequest, MAX_TEXT_BYTES,
@@ -83,6 +83,7 @@ struct PendingContextReplacement {
     instruction: TextRequest,
     speech_sequence: u64,
     text_sequence: u64,
+    response_sequence: u64,
 }
 
 pub(crate) struct SpokenText {
@@ -340,7 +341,9 @@ pub(super) struct Media {
     waiting_for_interruption: bool,
     interrupt: Option<Interrupt>,
     context_replacement: Option<PendingContextReplacement>,
-    replacement_requests: VecDeque<ReplaceContextResponse>,
+    replacement_commands: VecDeque<ReplaceContextResponse>,
+    preempting_response: Option<String>,
+    preempt_frame_pending: Option<String>,
     active_response: watch::Sender<Option<String>>,
     spoken: VecDeque<SpokenText>,
     spoken_items: Vec<String>,
@@ -361,7 +364,9 @@ pub(super) struct Media {
     text_correlations: TextCorrelations,
     received_text_sequence: u64,
     speech_sequence: u64,
+    response_sequence: u64,
     text_cancelled_response: Option<String>,
+    text_cancel_rejected_response: Option<String>,
     interrupt_for_text: bool,
     retired_text_creates: VecDeque<String>,
     context_generation_waiting: Option<String>,
@@ -393,7 +398,9 @@ impl Media {
                 waiting_for_interruption: false,
                 interrupt: None,
                 context_replacement: None,
-                replacement_requests: VecDeque::new(),
+                replacement_commands: VecDeque::new(),
+                preempting_response: None,
+                preempt_frame_pending: None,
                 active_response,
                 spoken: VecDeque::new(),
                 spoken_items: Vec::new(),
@@ -414,7 +421,9 @@ impl Media {
                 text_correlations: sender.text_correlations.clone(),
                 received_text_sequence: 0,
                 speech_sequence: 0,
+                response_sequence: 0,
                 text_cancelled_response: None,
+                text_cancel_rejected_response: None,
                 interrupt_for_text: false,
                 retired_text_creates: VecDeque::new(),
                 context_generation_waiting: None,
@@ -528,6 +537,14 @@ impl Media {
             && self.context_response_available()
         {
             if let Some(previous) = self.text_turn.take() {
+                if !previous.last_response_id.is_empty() && previous.terminal.is_none() {
+                    self.publish_text_request_event(&previous.request, json!({
+                        "type": if previous.request.user { "agentview.text_response_completed" } else { "agentview.context_response_completed" },
+                        "item_id": previous.request.item_id,
+                        "response_id": previous.last_response_id,
+                        "status": "cancelled",
+                    }));
+                }
                 previous.request.finish(QwenRealtimeTextReply {
                     response_id: previous.last_response_id,
                     text: previous.text,
@@ -594,10 +611,20 @@ impl Media {
 
     pub(super) fn retain_context_response(&mut self, request: TextRequest) {
         // Replacement cues belong to the interrupted response and the user turn
-        // observed at admission. Once another turn owns this Frame, discard only
-        // that cue instead of replaying the old replacement after the user reply.
+        // observed at admission. Once another turn or newer provider response
+        // owns this Frame, discard only that cue instead of replaying the old
+        // replacement after another reply.
         if let Some(origin) = &request.replacement {
-            self.observe_replacement_skipped(&origin.response_id, "user_turn");
+            let user_intervened = origin.speech_sequence != self.speech_sequence
+                || origin.text_sequence != self.text_correlations.accepted_text_sequence()
+                || !self.user_texts.is_empty()
+                || self.prepared_text.is_some();
+            let reason = if !user_intervened && origin.response_sequence != self.response_sequence {
+                "response_superseded"
+            } else {
+                "user_turn"
+            };
+            self.observe_replacement_skipped(&origin.response_id, reason);
             return;
         }
         // Correlated completion commands represent one queued delivery. Voice
@@ -609,14 +636,16 @@ impl Media {
     }
 
     pub(super) fn replacement_is_superseded(&self, request: &TextRequest) -> bool {
-        // The socket reader counts voice turns, while the Component control queue
-        // counts accepted text before that text reaches this reader. Both advance
-        // independently of Frame ACKs. An old replacement yields even if a voice
-        // turn already ended or new text still waits in either queue. Only its
-        // optional generation is discarded; current input continues.
+        // The socket reader counts voice turns and provider responses, while the
+        // Component control queue counts accepted text before that text reaches
+        // this reader. All advance independently of Frame ACKs. An old
+        // replacement yields even if a voice turn or intervening response already
+        // ended or new text still waits in either queue. Only its optional
+        // generation is discarded; current input continues.
         request.replacement.as_ref().is_some_and(|origin| {
             origin.speech_sequence != self.speech_sequence
                 || origin.text_sequence != self.text_correlations.accepted_text_sequence()
+                || origin.response_sequence != self.response_sequence
                 || !self.user_texts.is_empty()
                 || self.prepared_text.is_some()
         })
@@ -629,18 +658,105 @@ impl Media {
         }));
     }
 
-    async fn replace_context_response(
+    fn active_unpreempted_response(&self) -> bool {
+        self.decoder
+            .active_response()
+            .is_some_and(|active| self.preempting_response.as_deref() != Some(active))
+    }
+
+    pub(super) fn clear_preempting_response(&mut self) {
+        self.preempting_response = None;
+        self.preempt_frame_pending = None;
+    }
+
+    fn turn_uninterrupted(
+        &self,
+        speech_sequence: u64,
+        text_sequence: u64,
+        response_sequence: u64,
+    ) -> bool {
+        speech_sequence == self.speech_sequence
+            && text_sequence == self.text_correlations.accepted_text_sequence()
+            && self.received_text_sequence == self.text_correlations.accepted_text_sequence()
+            && response_sequence == self.response_sequence
+            && !self.input_speech
+            && !self.awaiting_speech_response
+            && !self.awaiting_commit
+            && self.user_texts.is_empty()
+            && self.prepared_text.is_none()
+            && !self.interrupt_for_text
+    }
+
+    fn begin_direct_replacement_preemption(
         &mut self,
-        socket: &mut Socket,
-        request: ReplaceContextResponse,
-    ) -> Result<(), Error> {
+        response_id: String,
+        mut instruction: TextRequest,
+        origin: ContextReplacementOrigin,
+    ) {
+        self.publish_context_refresh_event(json!({
+            "type": "agentview.context_replacement_preempting",
+            "response_id": response_id,
+            "cancel_rejected": true,
+        }));
+        instruction.replacement = Some(origin);
+        self.context_refresh_pending = true;
+        self.context_response_pending.push_front(instruction);
+        self.preempting_response = Some(response_id.clone());
+        self.preempt_frame_pending = Some(response_id);
+    }
+
+    fn try_begin_direct_text_preemption(&mut self) {
+        // Why check: On `smart_turn_v2` voice auto-replies, Qwen rejects
+        // `response.cancel` while keeping the old reply open for 6-13s.
+        // `text_cancel_rejected_response` records that rejection for the active
+        // response; however, if microphone speech is currently mid-utterance,
+        // Qwen's VAD owns the turn until it commits or ends with `turn_invalid`.
+        // Without checking both the active response and speech state, formal
+        // text would either stall 10s behind an uncancellable auto-reply or
+        // fire `response.create` inside live user speech. Enter direct
+        // preemption only while the same response is active, user text is still
+        // queued, and no microphone utterance owns the floor.
+        let Some(active_id) = self.decoder.active_response().map(str::to_owned) else {
+            self.text_cancel_rejected_response = None;
+            return;
+        };
+        if self.text_cancel_rejected_response.as_deref() != Some(active_id.as_str()) {
+            return;
+        }
+        if self.user_texts.is_empty() && self.prepared_text.is_none() {
+            self.text_cancel_rejected_response = None;
+            return;
+        }
+        if !self.input_speech
+            && !self.awaiting_speech_response
+            && !self.awaiting_commit
+            && self.preempting_response.as_deref() != Some(active_id.as_str())
+        {
+            self.text_cancel_rejected_response = None;
+            self.text_cancelled_response = None;
+            self.interrupt_for_text = false;
+            self.publish_context_refresh_event(json!({
+                "type": "agentview.text_response_preempting",
+                "response_id": active_id,
+            }));
+            self.context_refresh_pending = true;
+            self.preempting_response = Some(active_id.clone());
+            self.preempt_frame_pending = Some(active_id);
+        }
+    }
+
+    fn replacement_admission_rejection(
+        &self,
+        response_id: &str,
+        text_sequence: u64,
+    ) -> Option<&'static str> {
         // The application captured a response ID before this control reached the
         // socket owner. A response may end, or voice/text may take the next turn,
         // across that handoff. Reject only this optional request so an old cue
-        // cannot cancel the newer response or replace the user's pending reply.
+        // cannot cancel a newer response or replace the user's pending reply.
         // Accepted/received text counts also expose formal input that still waits
         // in either control queue before this socket owner can receive it.
-        let rejection = if self.decoder.active_response() != Some(request.response_id.as_str()) {
+        if self.decoder.active_response() != Some(response_id) {
             Some("stale_response")
         } else if self.input_speech
             || self.awaiting_speech_response
@@ -648,22 +764,29 @@ impl Media {
             || !self.user_texts.is_empty()
             || self.prepared_text.is_some()
             || self.interrupt_for_text
-            || request.text_sequence != self.text_correlations.accepted_text_sequence()
+            || text_sequence != self.text_correlations.accepted_text_sequence()
             || self.received_text_sequence != self.text_correlations.accepted_text_sequence()
         {
             Some("user_turn")
         } else if self.interrupt.is_some()
             || self.context_replacement.is_some()
             || self.text_cancelled_response.is_some()
+            || self.text_cancel_rejected_response.is_some()
+            || self.preempting_response.is_some()
         {
             Some("cancellation_pending")
         } else {
             None
-        };
-        if let Some(reason) = rejection {
-            self.observe_replacement_skipped(&request.response_id, reason);
-            return Ok(());
         }
+    }
+
+    async fn send_replacement_cancel(
+        &mut self,
+        socket: &mut Socket,
+        response_id: String,
+        text_sequence: u64,
+        instruction: TextRequest,
+    ) -> Result<(), Error> {
         static NEXT_REPLACEMENT_CANCEL: AtomicU64 = AtomicU64::new(1);
         let cancel_event_id = format!(
             "{REPLACEMENT_CANCEL_PREFIX}{}",
@@ -676,16 +799,37 @@ impl Media {
         .await?;
         self.publish_context_refresh_event(json!({
             "type":"agentview.context_replacement_cancel_sent",
-            "response_id":request.response_id, "event_id":cancel_event_id,
+            "response_id":response_id, "event_id":cancel_event_id,
         }));
         self.context_replacement = Some(PendingContextReplacement {
-            response_id: request.response_id,
+            response_id,
             cancel_event_id,
-            instruction: request.instruction,
+            instruction,
             speech_sequence: self.speech_sequence,
-            text_sequence: request.text_sequence,
+            text_sequence,
+            response_sequence: self.response_sequence,
         });
         Ok(())
+    }
+
+    async fn replace_context_response(
+        &mut self,
+        socket: &mut Socket,
+        request: ReplaceContextResponse,
+    ) -> Result<(), Error> {
+        if let Some(reason) =
+            self.replacement_admission_rejection(&request.response_id, request.text_sequence)
+        {
+            self.observe_replacement_skipped(&request.response_id, reason);
+            return Ok(());
+        }
+        self.send_replacement_cancel(
+            socket,
+            request.response_id,
+            request.text_sequence,
+            request.instruction,
+        )
+        .await
     }
 
     pub(super) fn settle_text_turn(&mut self) {
@@ -874,7 +1018,7 @@ impl Media {
     }
 
     pub(super) fn context_response_available(&self) -> bool {
-        !self.decoder.is_responding()
+        !self.active_unpreempted_response()
             && !self.input_speech
             && !self.awaiting_speech_response
             && !self.awaiting_commit
@@ -985,7 +1129,7 @@ impl Media {
             })
     }
 
-    pub(super) fn observe(&mut self, event: &Value) -> Result<(), Error> {
+    pub(super) fn observe(&mut self, event: &Value) -> Result<bool, Error> {
         if let Some(d) = &self.diagnostics {
             d.received(event);
         }
@@ -993,30 +1137,131 @@ impl Media {
             self.events.publish_server_event(Arc::new(event.clone()));
         }
         if self.is_cancel_rejection(event) {
-            // Qwen may reject cancel while the old response is completing or
-            // when automatic generation cannot be cancelled by a client. Only
-            // this control request failed. Keep processing audio and the reply.
+            // Why check: Qwen `smart_turn_v2` rejects `response.cancel` on
+            // voice-auto-triggered replies with `Conversation has no active
+            // response.` while continuing to stream the old reply for 6-13s.
+            // Correlating the rejection to the pending replacement, explicit
+            // interrupt, or formal text cancel lets `replace_context_response`
+            // and `submit_text` fall back immediately to direct `item.create` +
+            // `response.create` preemption while the target response still owns
+            // the floor without intervening user speech/text. If user input
+            // intervened during the cancel RTT, skip only the replacement so
+            // the user turn keeps ownership.
             let reference = event["error"]["event_id"]
                 .as_str()
                 .or_else(|| event["error"]["request_event_id"].as_str());
-            // Replacement cancellation has its own request ID. A delayed refusal
-            // of an earlier cancellation must not discard a later replacement or
-            // settle an independent explicit interrupt. If Qwen omits a reference,
-            // discard the pending optional cue while the current reply continues.
-            let rejected_replacement = self.context_replacement.take_if(|pending| {
+            let matched_replacement = self.context_replacement.as_ref().is_some_and(|pending| {
                 reference.is_none() || reference == Some(pending.cancel_event_id.as_str())
             });
-            if let Some(pending) = rejected_replacement {
-                self.observe_replacement_skipped(&pending.response_id, "cancel_rejected");
+            if matched_replacement {
+                if let Some(pending) = self.context_replacement.take() {
+                    if self.decoder.active_response() != Some(pending.response_id.as_str()) {
+                        self.observe_replacement_skipped(&pending.response_id, "stale_response");
+                    } else if self.turn_uninterrupted(
+                        pending.speech_sequence,
+                        pending.text_sequence,
+                        pending.response_sequence,
+                    ) {
+                        let origin = ContextReplacementOrigin {
+                            response_id: pending.response_id.clone(),
+                            speech_sequence: pending.speech_sequence,
+                            text_sequence: pending.text_sequence,
+                            response_sequence: pending.response_sequence,
+                        };
+                        self.begin_direct_replacement_preemption(
+                            pending.response_id,
+                            pending.instruction,
+                            origin,
+                        );
+                    } else {
+                        self.observe_replacement_skipped(&pending.response_id, "user_turn");
+                    }
+                }
             } else if !reference.is_some_and(|id| id.starts_with(REPLACEMENT_CANCEL_PREFIX)) {
                 if let Some(request) = self.interrupt.take() {
                     let _ = request
                         .result
                         .send(Err(super::output::server_error(&event["error"])));
+                } else if let Some(cancelled_id) = self.text_cancelled_response.take() {
+                    if self.decoder.active_response() == Some(cancelled_id.as_str()) {
+                        self.text_cancel_rejected_response = Some(cancelled_id);
+                        self.try_begin_direct_text_preemption();
+                    }
                 }
             }
-            return Ok(());
+            return Ok(true);
         }
+
+        let decoded = self.decoder.decode(event)?;
+        // Why check: `AudioDecoder` classifies trailing deltas or a delayed
+        // `response.done` for an already preempted/retired response as
+        // `StaleResponse`. Consuming them before mutating `Media` prevents a
+        // late old `response.done` from wiping the new response's `notice`,
+        // `text_turn`, `context_generation_waiting`, or diagnostics owner.
+        // Observe-only and report `Ok(false)` so `admit` drops the stale event.
+        if let AudioDecodeOutcome::StaleResponse {
+            response_id,
+            event_type,
+        } = decoded
+        {
+            tracing::warn!(
+                event = "qwen_stale_response_event_ignored",
+                stale_response_id = %response_id,
+                event_type = %event_type,
+                active_response_id = self.decoder.active_response(),
+                "ignoring residual event for retired response"
+            );
+            self.publish_context_refresh_event(json!({
+                "type": "agentview.stale_response_event_ignored",
+                "response_id": response_id,
+                "event_type": event_type,
+                "active_response_id": self.decoder.active_response(),
+            }));
+            return Ok(false);
+        }
+
+        if let AudioDecodeOutcome::Preempted {
+            preempted_response_id,
+            started_response_id,
+        } = decoded
+        {
+            tracing::warn!(
+                event = "qwen_response_preempted",
+                preempted_response_id = %preempted_response_id,
+                response_id = %started_response_id,
+                "new response.created preempted active response without response.done"
+            );
+            self.publish_context_refresh_event(json!({
+                "type": "agentview.response_preempted",
+                "preempted_response_id": preempted_response_id,
+                "response_id": started_response_id,
+            }));
+            self.settle_preempted_response(&preempted_response_id);
+            if let Some(notice) = self.notice.as_ref().filter(|notice| notice.requested) {
+                tracing::info!(
+                    event = "qwen_spoken_notice_response",
+                    item_id = notice.item_id,
+                    response_id = started_response_id.as_str()
+                );
+            }
+            self.observe_text_turn(event);
+            if self.mode == Mode::SmartTurnV2 {
+                self.awaiting_commit = false;
+                self.awaiting_speech_response = false;
+                self.response_sequence = self.response_sequence.wrapping_add(1);
+                self.active_response
+                    .send_replace(Some(started_response_id.clone()));
+            }
+            self.events
+                .publish(QwenRealtimeAudioEvent::ResponseStarted {
+                    response_id: started_response_id,
+                });
+            if let Some(d) = &self.diagnostics {
+                d.admitted(event);
+            }
+            return Ok(true);
+        }
+
         match event["type"].as_str() {
             Some("input_audio_buffer.speech_started") => {
                 self.speech_sequence = self.speech_sequence.wrapping_add(1);
@@ -1035,6 +1280,7 @@ impl Media {
                 self.input_speech_item_id = None;
                 if event["reason"] == "turn_invalid" {
                     self.awaiting_speech_response = false;
+                    self.try_begin_direct_text_preemption();
                 }
             }
             Some("conversation.item.created") => {
@@ -1076,8 +1322,17 @@ impl Media {
                 }
             }
             Some("response.done") => {
+                let was_preempting = event["response"]["id"]
+                    .as_str()
+                    .is_some_and(|id| self.preempting_response.as_deref() == Some(id));
+                if was_preempting {
+                    self.clear_preempting_response();
+                }
                 self.text_cancelled_response = None;
-                self.context_generation_waiting = None;
+                self.text_cancel_rejected_response = None;
+                if !was_preempting {
+                    self.context_generation_waiting = None;
+                }
                 self.spoken_pending = false;
                 self.notice = None;
             }
@@ -1098,7 +1353,7 @@ impl Media {
                 _ => {}
             }
         }
-        if let Some(event) = self.decoder.decode(event)? {
+        if let AudioDecodeOutcome::Event(event) = decoded {
             match &event {
                 QwenRealtimeAudioEvent::InputCommitted { item_id } => {
                     if self.mode == Mode::SmartTurnV2 {
@@ -1117,7 +1372,7 @@ impl Media {
                         }
                         self.awaiting_commit = true;
                         self.events.publish(event);
-                        return Ok(());
+                        return Ok(true);
                     }
                     if self.pending_asr.len() >= MAX_PENDING_TRANSCRIPTIONS {
                         return Err(Error::Limit {
@@ -1139,6 +1394,7 @@ impl Media {
                 {
                     self.awaiting_commit = false;
                     self.awaiting_speech_response = false;
+                    self.response_sequence = self.response_sequence.wrapping_add(1);
                     self.active_response.send_replace(Some(response_id.clone()));
                 }
                 QwenRealtimeAudioEvent::ResponseEnded {
@@ -1147,28 +1403,25 @@ impl Media {
                     ..
                 } => {
                     self.active_response.send_replace(None);
-                    // This pending cue is owned by the response the socket reader
-                    // cancelled. Wait for its actual terminal, then arm generation
-                    // only for a confirmed cancellation with no intervening user
-                    // turn. A normal completion/refusal discards just this cue.
+                    // This pending replacement is owned by the response the socket
+                    // reader cancelled. Wait for its actual cancelled terminal
+                    // before arming the replacement cue; intervening speech/text
+                    // discards only this optional cue.
                     if let Some(mut pending) = self
                         .context_replacement
                         .take_if(|pending| pending.response_id == *response_id)
                     {
-                        if *status == QwenRealtimeResponseStatus::Cancelled
-                            && pending.speech_sequence == self.speech_sequence
-                            && pending.text_sequence
-                                == self.text_correlations.accepted_text_sequence()
-                            && !self.input_speech
-                            && !self.awaiting_speech_response
-                            && !self.awaiting_commit
-                            && self.user_texts.is_empty()
-                            && self.prepared_text.is_none()
-                        {
+                        let turn_uninterrupted = self.turn_uninterrupted(
+                            pending.speech_sequence,
+                            pending.text_sequence,
+                            pending.response_sequence,
+                        );
+                        if *status == QwenRealtimeResponseStatus::Cancelled && turn_uninterrupted {
                             pending.instruction.replacement = Some(ContextReplacementOrigin {
                                 response_id: pending.response_id,
                                 speech_sequence: pending.speech_sequence,
                                 text_sequence: pending.text_sequence,
+                                response_sequence: pending.response_sequence,
                             });
                             self.context_refresh_pending = true;
                             self.context_response_pending
@@ -1207,7 +1460,78 @@ impl Media {
         if let Some(d) = &self.diagnostics {
             d.admitted(event);
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn settle_preempted_response(&mut self, preempted_id: &str) {
+        if self.text_cancelled_response.as_deref() == Some(preempted_id) {
+            self.text_cancelled_response = None;
+        }
+        if self.text_cancel_rejected_response.as_deref() == Some(preempted_id) {
+            self.text_cancel_rejected_response = None;
+        }
+        if self.preempting_response.as_deref() == Some(preempted_id) {
+            self.preempting_response = None;
+        }
+        if self.preempt_frame_pending.as_deref() == Some(preempted_id) {
+            self.preempt_frame_pending = None;
+        }
+        self.waiting_for_interruption = false;
+        self.spoken_pending = false;
+        self.notice = None;
+        // Why check: `self.text_turn` may either own the preempted `resp1`
+        // (`response_id == Some(preempted_id)`) or already represent the newly
+        // submitted preempting `resp2` (`response_id == None`). Cancel only a
+        // turn bound to `preempted_id` so `resp2`'s waiting `ActiveTextTurn`
+        // remains intact to bind `started_response_id`.
+        if self
+            .text_turn
+            .as_ref()
+            .is_some_and(|turn| turn.response_id.as_deref() == Some(preempted_id))
+        {
+            if let Some(turn) = self.text_turn.as_mut() {
+                turn.terminal = Some(QwenRealtimeTextReply {
+                    response_id: preempted_id.to_owned(),
+                    text: turn.text.clone(),
+                    status: QwenRealtimeResponseStatus::Cancelled,
+                    error: None,
+                });
+            }
+            self.settle_text_turn();
+        }
+        if let Some(pending) = self
+            .context_replacement
+            .take_if(|pending| pending.response_id == preempted_id)
+        {
+            let user_intervened = !self.turn_uninterrupted(
+                pending.speech_sequence,
+                pending.text_sequence,
+                pending.response_sequence,
+            );
+            self.observe_replacement_skipped(
+                &pending.response_id,
+                if user_intervened {
+                    "user_turn"
+                } else {
+                    "response_superseded"
+                },
+            );
+        }
+        if self
+            .interrupt
+            .as_ref()
+            .is_some_and(|request| request.response_id == preempted_id)
+        {
+            if let Some(request) = self.interrupt.take() {
+                let _ = request.result.send(Ok(true));
+            }
+        }
+        self.active_response.send_replace(None);
+        self.events.publish(QwenRealtimeAudioEvent::ResponseEnded {
+            response_id: preempted_id.to_owned(),
+            status: QwenRealtimeResponseStatus::Cancelled,
+            error: None,
+        });
     }
 
     /// Waits for the next committed user utterance or the end of input.
@@ -1248,7 +1572,8 @@ impl Media {
             && self.prepared_text.is_none()
             && self.text_turn.is_none()
             && self.context_replacement.is_none()
-            && self.replacement_requests.is_empty()
+            && self.replacement_commands.is_empty()
+            && self.preempt_frame_pending.is_none()
             && self.controls.is_empty()
     }
 
@@ -1279,19 +1604,27 @@ impl Media {
         responding: bool,
     ) -> Result<(Value, usize), Error> {
         loop {
+            if let Some(response_id) = self.preempt_frame_pending.take() {
+                return Ok((
+                    json!({"type": "agentview.preempt_response", "response_id": response_id}),
+                    0,
+                ));
+            }
             // New text can reach the queue after an earlier response.create
             // but before Qwen assigns its response ID. The socket reader keeps
             // this intent until that response becomes cancellable. Deferring
             // an ACKed item after a VAD race does not set this new-input intent.
             if self.interrupt_for_text {
                 if let Some(response_id) = self.decoder.active_response().map(str::to_owned) {
-                    // A replacement may already have sent cancellation for this
-                    // response. Formal text still supersedes its queued cue, but
-                    // shares the pending terminal instead of sending a duplicate.
+                    // A replacement may already have sent cancellation or
+                    // started direct preemption for this response. Formal text
+                    // supersedes its queued cue and shares the pending
+                    // transition instead of issuing a duplicate cancellation.
                     let replacement_pending = self
                         .context_replacement
                         .as_ref()
-                        .is_some_and(|pending| pending.response_id == response_id);
+                        .is_some_and(|pending| pending.response_id == response_id)
+                        || self.preempting_response.as_deref() == Some(response_id.as_str());
                     if !replacement_pending {
                         if self.text_cancelled_response.as_deref() != Some(response_id.as_str()) {
                             transport::send(socket, json!({"type":"response.cancel"}).to_string())
@@ -1327,7 +1660,7 @@ impl Media {
             // received during a reply stays queued until the following normal
             // Frame; a user utterance already in progress takes precedence.
             let idle = !responding
-                && !self.decoder.is_responding()
+                && !self.active_unpreempted_response()
                 && !self.input_speech
                 && !self.awaiting_speech_response
                 && !self.awaiting_commit;
@@ -1369,21 +1702,28 @@ impl Media {
                         self.context_response_pending.push_back(text);
                     }
                     Some(TextControl::Replace(request)) => {
-                        self.replacement_requests.push_back(request);
+                        self.replacement_commands.push_back(request);
                     }
                     None => self.controls_closed = true,
                 },
                 result = receive(socket, responding || self.awaiting_commit || self.spoken_pending) => {
                     let (event, bytes) = result?;
-                    return self.admit(event, bytes);
+                    let (admitted, admitted_bytes) = self.admit(event, bytes)?;
+                    if let Some(response_id) = self.preempt_frame_pending.take() {
+                        return Ok((
+                            json!({"type": "agentview.preempt_response", "response_id": response_id}),
+                            0,
+                        ));
+                    }
+                    return Ok((admitted, admitted_bytes));
                 }
                 // A replacement's target came from a previously consumed event.
                 // Poll ready socket events before admitting it, so an already
                 // arrived old terminal/new response can retire that target first.
                 // Formal text keeps the control branch above and cannot be
                 // starved by a continuous stream of ready response audio.
-                () = std::future::ready(()), if !self.replacement_requests.is_empty() => {
-                    if let Some(request) = self.replacement_requests.pop_front() {
+                () = std::future::ready(()), if !self.replacement_commands.is_empty() => {
+                    if let Some(request) = self.replacement_commands.pop_front() {
                         self.replace_context_response(socket, request).await?;
                     }
                 }
@@ -1450,7 +1790,7 @@ impl Media {
                         self.context_response_pending.push_back(instruction);
                     }
                     Some(Input::ReplaceContextResponse(request)) => {
-                        self.replacement_requests.push_back(request);
+                        self.replacement_commands.push_back(request);
                     }
                     Some(Input::Commit) if responding => self.commit_pending = true,
                     Some(Input::Commit) => self.commit(socket).await?,
@@ -1464,12 +1804,15 @@ impl Media {
                         // Drop only that stale control so it never cancels the new reply.
                         if self.decoder.active_response() != Some(request.response_id.as_str()) {
                             let _ = request.result.send(Ok(false));
-                        // A replacement or formal-text cancellation already owns
-                        // this exact response's terminal. Refuse only the duplicate
-                        // interrupt so it cannot acquire that control's result.
+                        // A replacement or formal-text cancellation/preemption
+                        // already owns this exact response's terminal. Refuse
+                        // only the duplicate interrupt so it cannot acquire that
+                        // control's result.
                         } else if self.interrupt.is_some()
                             || self.context_replacement.is_some()
                             || self.text_cancelled_response.is_some()
+                            || self.text_cancel_rejected_response.is_some()
+                            || self.preempting_response.is_some()
                         {
                             let _ = request.result.send(Err(Fault::retryable(Code::Unavailable, Reason::UpstreamRejected)));
                         } else {
@@ -1480,7 +1823,7 @@ impl Media {
                     Some(Input::Finish) | None => {
                         self.finished = true;
                         self.input.close();
-                        if !responding && self.spoken.is_empty() && !self.spoken_pending {
+                        if self.is_finished() && !responding && !self.spoken_pending {
                             // Allow the idle driver to settle pending ASR with its own deadline.
                             if self.mode == Mode::SmartTurnV2 {
                                 // Late transcripts are observations and do not prevent shutdown.
@@ -1513,6 +1856,7 @@ impl Media {
         }
         if self.text_response_rejection(&event) {
             self.events.publish_server_event(Arc::new(event.clone()));
+            self.clear_preempting_response();
             if let Some(turn) = self.text_turn.take() {
                 // A VAD event after this create makes its refusal a speech
                 // race, rather than a refusal of the original text input.
@@ -1542,6 +1886,7 @@ impl Media {
                 "reason":"provider_rejected",
             }));
             if current {
+                self.clear_preempting_response();
                 self.context_generation_waiting = None;
                 if let Some(turn) = self.text_turn.take() {
                     self.fail_text(
@@ -1599,8 +1944,10 @@ impl Media {
                 .any(|(_, item_id)| Some(item_id.as_str()) == event["item_id"].as_str()),
             _ => false,
         };
-        self.observe(&event)?;
-        if notice_ack {
+        let admitted = self.observe(&event)?;
+        if !admitted {
+            Ok((json!({"type": "agentview.stale_response_event_ignored"}), 0))
+        } else if notice_ack {
             Ok((json!({"type":"agentview.notice_ack"}), 0))
         } else if self.is_cancel_rejection(&event) {
             Ok((json!({"type": "agentview.cancel_rejected"}), 0))

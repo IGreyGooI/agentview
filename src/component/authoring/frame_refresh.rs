@@ -71,7 +71,7 @@ impl FrameRefresh {
         self.with_dispatcher(|dispatcher| Ok(dispatcher.active_response.borrow().clone()))
     }
 
-    /// Cancel the specified active provider response, submit context, and request a new reply.
+    /// Cancel or preempt the specified active provider response, submit context, and request a new reply.
     /// The provider admits the replacement only while that response still owns the turn.
     pub async fn interrupt_and_respond(
         &self,

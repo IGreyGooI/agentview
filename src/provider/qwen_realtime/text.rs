@@ -130,6 +130,7 @@ pub(crate) struct ContextReplacementOrigin {
     pub(crate) response_id: String,
     pub(crate) speech_sequence: u64,
     pub(crate) text_sequence: u64,
+    pub(crate) response_sequence: u64,
 }
 
 pub(crate) struct TextRequest {

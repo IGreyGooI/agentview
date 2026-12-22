@@ -1,5 +1,7 @@
 //! Typed media events and PCM16 encoding for Qwen Realtime.
 
+use std::collections::VecDeque;
+
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
 
@@ -15,10 +17,26 @@ pub const QWEN_REALTIME_INPUT_SAMPLE_RATE_HZ: u32 = 16_000;
 pub const QWEN_REALTIME_OUTPUT_SAMPLE_RATE_HZ: u32 = 24_000;
 /// Maximum accepted PCM16 bytes in one append operation.
 pub const QWEN_REALTIME_MAX_INPUT_CHUNK_BYTES: usize = 32 * 1024;
+const MAX_RETIRED_RESPONSES: usize = 32;
 
 #[derive(Default)]
 pub(super) struct AudioDecoder {
     active_response: Option<String>,
+    retired_responses: VecDeque<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AudioDecodeOutcome {
+    None,
+    Event(QwenRealtimeAudioEvent),
+    Preempted {
+        preempted_response_id: String,
+        started_response_id: String,
+    },
+    StaleResponse {
+        response_id: String,
+        event_type: String,
+    },
 }
 
 /// Terminal state reported by the server for one response.
@@ -108,14 +126,31 @@ impl AudioDecoder {
         self.active_response.as_deref()
     }
 
-    // Qwen's typed response ID owns all audio/transcript chunks until done.
-    // An out-of-owner chunk or malformed PCM would play another reply's bytes
-    // or invalid samples. Existing failures end this session; this change only
-    // preserves their source for diagnostics, including their actual check.
-    pub(super) fn decode(
-        &mut self,
-        event: &Value,
-    ) -> Result<Option<QwenRealtimeAudioEvent>, Error> {
+    pub(super) fn is_retired_response(&self, response_id: &str) -> bool {
+        self.retired_responses
+            .iter()
+            .any(|retired| retired == response_id)
+    }
+
+    fn retire_response(&mut self, response_id: String) {
+        self.retired_responses
+            .retain(|retired| retired != &response_id);
+        if self.retired_responses.len() == MAX_RETIRED_RESPONSES {
+            self.retired_responses.pop_front();
+        }
+        self.retired_responses.push_back(response_id);
+    }
+
+    // Qwen owns the wire response lifecycle and, during `smart_turn_v2`
+    // preemption, emits a new `response.created` without first emitting the
+    // superseded response's `response.done`. Residual chunks or a late
+    // `response.done` for a recently retired response may also arrive in
+    // transit. Without distinguishing implicit preemption / retired IDs from
+    // genuinely malformed or uncorrelated payloads, a valid preemption would
+    // tear down the live WebSocket or play stale audio after `ResponseEnded`.
+    // Preemption closes the former response as `Cancelled` before starting the
+    // replacement, and retired-response events are observed and ignored.
+    pub(super) fn decode(&mut self, event: &Value) -> Result<AudioDecodeOutcome, Error> {
         let kind = string(event, "type")?;
         let decoded = match kind.as_str() {
             "input_audio_buffer.committed" => QwenRealtimeAudioEvent::InputCommitted {
@@ -156,18 +191,53 @@ impl AudioDecoder {
             }
             "response.created" => {
                 let response_id = identity(&event["response"], "id")?;
-                if self.active_response.is_some()
-                    || string(&event["response"], "status")? != "in_progress"
-                {
+                if string(&event["response"], "status")? != "in_progress" {
                     return Err(transport::protocol_fault());
                 }
-                self.active_response = Some(response_id.clone());
+                // Why check: Qwen maintains active response creation across
+                // client `response.create` preemption and server VAD turns.
+                // Duplicate `response.created` for the already active ID must
+                // not emit a second `ResponseStarted`; a new ID while an older
+                // response has not emitted `response.done` means Qwen
+                // implicitly preempted the older response. Failing here would
+                // disconnect the live voice WebSocket instead of switching to
+                // the new reply. Duplicate active IDs are observed and ignored;
+                // new IDs retire the old response as `Cancelled` and start the
+                // replacement.
+                if self.active_response.as_deref() == Some(response_id.as_str()) {
+                    return Ok(AudioDecodeOutcome::StaleResponse {
+                        response_id,
+                        event_type: kind,
+                    });
+                }
+                self.retired_responses
+                    .retain(|retired| retired != &response_id);
+                if let Some(preempted) = self.active_response.replace(response_id.clone()) {
+                    self.retire_response(preempted.clone());
+                    return Ok(AudioDecodeOutcome::Preempted {
+                        preempted_response_id: preempted,
+                        started_response_id: response_id,
+                    });
+                }
                 QwenRealtimeAudioEvent::ResponseStarted { response_id }
             }
             "response.done" => {
                 let response = &event["response"];
                 let response_id = identity(response, "id")?;
+                // Why check: `active_response` and `retired_responses` track
+                // server responses across preemption boundaries. A delayed
+                // `response.done` for an already preempted/retired response
+                // can arrive after the next response has started; treating it
+                // as a fatal protocol error would drop the live session, while
+                // admitting it would prematurely end the new response. Ignore
+                // and observe retired IDs; keep unknown IDs as protocol faults.
                 if self.active_response.as_deref() != Some(response_id.as_str()) {
+                    if self.is_retired_response(&response_id) {
+                        return Ok(AudioDecodeOutcome::StaleResponse {
+                            response_id,
+                            event_type: kind,
+                        });
+                    }
                     return Err(transport::protocol_fault());
                 }
                 let status = match string(response, "status")?.as_str() {
@@ -180,6 +250,7 @@ impl AudioDecoder {
                 let error = (status == QwenRealtimeResponseStatus::Failed)
                     .then(|| server_error(&response["status_details"]["error"]));
                 self.active_response = None;
+                self.retire_response(response_id.clone());
                 QwenRealtimeAudioEvent::ResponseEnded {
                     response_id,
                     status,
@@ -193,7 +264,20 @@ impl AudioDecoder {
             | "response.text.delta"
             | "response.text.done" => {
                 let response_id = identity(event, "response_id")?;
+                // Why check: Trailing media/transcript chunks from a preempted
+                // or completed response can arrive on the socket after local
+                // ownership moved to the newer response. Playing them would
+                // leak cancelled speech into the new answer, while failing
+                // `audio_response_id_mismatch` would drop the WebSocket.
+                // Observe and discard chunks belonging to `retired_responses`;
+                // retain `audio_response_id_mismatch` for never-started IDs.
                 if self.active_response.as_deref() != Some(response_id.as_str()) {
+                    if self.is_retired_response(&response_id) {
+                        return Ok(AudioDecodeOutcome::StaleResponse {
+                            response_id,
+                            event_type: kind,
+                        });
+                    }
                     return Err(transport::protocol_error(
                         "audio_response_id_mismatch",
                         serde_json::json!({}),
@@ -256,9 +340,32 @@ impl AudioDecoder {
                     _ => return Err(transport::protocol_fault()),
                 }
             }
-            _ => return Ok(None),
+            _ if kind.starts_with("response.") => {
+                // Why check: Non-audio `response.*` envelopes (`output_item.*`,
+                // `content_part.*`, `function_call_arguments.*`) for a retired
+                // response would otherwise pass through `Media` into `InFlight`
+                // and fail `Decoder::response_matches` on the new response.
+                // Observe and filter retired IDs here so only active response
+                // envelopes advance to the reaction decoder.
+                if let Some(response_id) = event
+                    .get("response_id")
+                    .and_then(Value::as_str)
+                    .or_else(|| event["response"]["id"].as_str())
+                {
+                    if self.active_response.as_deref() != Some(response_id)
+                        && self.is_retired_response(response_id)
+                    {
+                        return Ok(AudioDecodeOutcome::StaleResponse {
+                            response_id: response_id.to_owned(),
+                            event_type: kind,
+                        });
+                    }
+                }
+                return Ok(AudioDecodeOutcome::None);
+            }
+            _ => return Ok(AudioDecodeOutcome::None),
         };
-        Ok(Some(decoded))
+        Ok(AudioDecodeOutcome::Event(decoded))
     }
 }
 
@@ -310,7 +417,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             event,
-            Some(QwenRealtimeAudioEvent::InputTranscriptDelta {
+            AudioDecodeOutcome::Event(QwenRealtimeAudioEvent::InputTranscriptDelta {
                 item_id: "input-1".to_owned(),
                 content_index: 0,
                 text: "你好".to_owned(),
@@ -344,7 +451,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             event,
-            Some(QwenRealtimeAudioEvent::InputTranscriptDone {
+            AudioDecodeOutcome::Event(QwenRealtimeAudioEvent::InputTranscriptDone {
                 item_id: "input-1".to_owned(),
                 content_index: 0,
                 transcript: "你好世界".to_owned(),
@@ -357,8 +464,81 @@ mod tests {
                     "response": {"id": "response-2", "status": "in_progress"},
                 }))
                 .unwrap(),
-            Some(QwenRealtimeAudioEvent::ResponseStarted { response_id })
+            AudioDecodeOutcome::Event(QwenRealtimeAudioEvent::ResponseStarted { response_id })
                 if response_id == "response-2"
         ));
+    }
+
+    #[test]
+    fn preempting_response_created_retires_active_response_and_ignores_residual_events() {
+        let mut decoder = AudioDecoder::default();
+        assert_eq!(
+            decoder
+                .decode(&json!({
+                    "type": "response.created",
+                    "response": {"id": "resp-1", "status": "in_progress"},
+                }))
+                .unwrap(),
+            AudioDecodeOutcome::Event(QwenRealtimeAudioEvent::ResponseStarted {
+                response_id: "resp-1".to_owned(),
+            })
+        );
+        assert_eq!(
+            decoder
+                .decode(&json!({
+                    "type": "response.created",
+                    "response": {"id": "resp-2", "status": "in_progress"},
+                }))
+                .unwrap(),
+            AudioDecodeOutcome::Preempted {
+                preempted_response_id: "resp-1".to_owned(),
+                started_response_id: "resp-2".to_owned(),
+            }
+        );
+        assert_eq!(decoder.active_response(), Some("resp-2"));
+        for stale in [
+            json!({
+                "type": "response.audio.delta",
+                "response_id": "resp-1",
+                "item_id": "item-1",
+                "content_index": 0,
+                "delta": "AAAA",
+            }),
+            json!({
+                "type": "response.audio_transcript.done",
+                "response_id": "resp-1",
+                "item_id": "item-1",
+                "content_index": 0,
+                "transcript": "旧回答",
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "response_id": "resp-1",
+                "output_index": 0,
+                "item": {"id": "item-1"},
+            }),
+            json!({
+                "type": "response.done",
+                "response": {"id": "resp-1", "status": "completed"},
+            }),
+        ] {
+            let expected_type = stale["type"].as_str().unwrap().to_owned();
+            assert_eq!(
+                decoder.decode(&stale).unwrap(),
+                AudioDecodeOutcome::StaleResponse {
+                    response_id: "resp-1".to_owned(),
+                    event_type: expected_type,
+                }
+            );
+        }
+        assert_eq!(decoder.active_response(), Some("resp-2"));
+        assert!(decoder
+            .decode(&json!({
+                "type": "response.audio.done",
+                "response_id": "never-started-response",
+                "item_id": "item-x",
+                "content_index": 0,
+            }))
+            .is_err());
     }
 }
